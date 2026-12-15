@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-latest
+    runs-on: macos-15
     defaults:
       run:
         working-directory: client-ipad
