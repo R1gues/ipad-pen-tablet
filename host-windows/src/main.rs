@@ -1,45 +1,166 @@
-//! Windows host application entrypoint (Phase 0 shell).
+//! Windows host application entrypoint (`egui`/`eframe` settings & status UI).
+
+use std::time::Duration;
 
 use anyhow::Result;
 use eframe::egui;
 
+use ipad_pen_host::capture::dxgi::{enumerate_monitors, MonitorInfo};
+use ipad_pen_host::input::windows_ink::PencilButtonMapping;
+use ipad_pen_host::session::{SessionConfig, SessionHandle, SessionStats};
+
 struct HostApp {
+    monitors: Vec<MonitorInfo>,
+    selected_monitor: usize,
     target_fps: u32,
     bitrate_mbps: u32,
-    status: String,
+    squeeze_mapping: PencilButtonMapping,
+    double_tap_mapping: PencilButtonMapping,
+    session: Option<SessionHandle>,
 }
 
-impl Default for HostApp {
-    fn default() -> Self {
+impl HostApp {
+    fn new() -> Self {
+        let monitors = enumerate_monitors().unwrap_or_default();
         Self {
+            monitors,
+            selected_monitor: 0,
             target_fps: 60,
             bitrate_mbps: 25,
-            status: "Waiting for iPad Air M3 (USB-C / LAN)...".to_owned(),
+            squeeze_mapping: PencilButtonMapping::RightClick,
+            double_tap_mapping: PencilButtonMapping::EraserKey,
+            session: None,
+        }
+    }
+
+    fn start_session(&mut self) {
+        let (adapter_index, output_index) = self
+            .monitors
+            .get(self.selected_monitor)
+            .map_or((0, 0), |m| (m.adapter_index, m.output_index));
+
+        let config = SessionConfig {
+            adapter_index,
+            output_index,
+            target_fps: self.target_fps,
+            bitrate_mbps: self.bitrate_mbps,
+            squeeze_mapping: self.squeeze_mapping,
+            double_tap_mapping: self.double_tap_mapping,
+        };
+        self.session = Some(SessionHandle::start(config));
+    }
+
+    fn stop_session(&mut self) {
+        if let Some(mut handle) = self.session.take() {
+            handle.stop();
         }
     }
 }
 
 impl eframe::App for HostApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(120));
+
+        let stats: SessionStats = self
+            .session
+            .as_ref()
+            .map_or_else(SessionStats::default, SessionHandle::stats_snapshot);
+        let is_running = self.session.is_some();
+
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("iPad Pen Tablet — Windows Host");
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             ui.group(|ui| {
-                ui.label(format!("Status: {}", self.status));
-                ui.label("Display Mode: Mirror Monitor (1:1 Letterbox)");
-                ui.label("Input Backend: Windows Ink (InjectSyntheticPointerInput)");
+                ui.label(format!("Status: {}", stats.state));
+                ui.label(format!("Stream: {}", stats.stream_resolution));
+                ui.label(format!("Encoder: {}", stats.encoder_backend));
+                ui.label(format!(
+                    "Live Telemetry: {:.1} fps | {} pen pkts/s",
+                    stats.actual_fps, stats.pen_packets_per_sec
+                ));
+                if let Some(pen) = stats.last_pen {
+                    ui.label(format!(
+                        "Pencil: x={} y={} pressure={}/1024 tilt=({}, {}) roll={}°",
+                        pen.x_norm, pen.y_norm, pen.pressure, pen.tilt_x, pen.tilt_y, pen.twist
+                    ));
+                }
             });
 
-            ui.add_space(12.0);
-            ui.heading("Stream Settings");
-            ui.add(egui::Slider::new(&mut self.target_fps, 30..=60).text("Target FPS"));
-            ui.add(egui::Slider::new(&mut self.bitrate_mbps, 5..=60).text("Bitrate (Mbps)"));
+            ui.add_space(10.0);
+            ui.heading("Display & Stream Settings");
 
-            ui.add_space(12.0);
-            ui.label("Phase 0 skeleton verified. Next: USB-C usbmuxd + DXGI capture.");
+            ui.add_enabled_ui(!is_running, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Monitor:");
+                    let current_label = self.monitors.get(self.selected_monitor).map_or_else(
+                        || "Primary Display".to_owned(),
+                        |m| format!("{} ({}x{})", m.name, m.rect.width, m.rect.height),
+                    );
+                    egui::ComboBox::from_id_salt("monitor_picker")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for (idx, m) in self.monitors.iter().enumerate() {
+                                let label =
+                                    format!("{} ({}x{})", m.name, m.rect.width, m.rect.height);
+                                ui.selectable_value(&mut self.selected_monitor, idx, label);
+                            }
+                        });
+                    if ui.button("Refresh").clicked() {
+                        self.monitors = enumerate_monitors().unwrap_or_default();
+                        self.selected_monitor = self
+                            .selected_monitor
+                            .min(self.monitors.len().saturating_sub(1));
+                    }
+                });
+
+                ui.add(egui::Slider::new(&mut self.target_fps, 30..=60).text("Target FPS"));
+                ui.add(egui::Slider::new(&mut self.bitrate_mbps, 5..=50).text("Bitrate (Mbps)"));
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Pencil Pro Squeeze:");
+                    mapping_combo(ui, "squeeze_map", &mut self.squeeze_mapping);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Pencil Pro Double-Tap:");
+                    mapping_combo(ui, "double_tap_map", &mut self.double_tap_mapping);
+                });
+            });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if is_running {
+                    if ui.button("Stop Streaming").clicked() {
+                        self.stop_session();
+                    }
+                } else if ui.button("Start USB-C Streaming").clicked() {
+                    self.start_session();
+                }
+            });
         });
     }
+}
+
+fn mapping_combo(ui: &mut egui::Ui, id: &str, value: &mut PencilButtonMapping) {
+    let label = |m: PencilButtonMapping| match m {
+        PencilButtonMapping::RightClick => "Right-Click",
+        PencilButtonMapping::Undo => "Undo (Ctrl+Z)",
+        PencilButtonMapping::EraserKey => "Eraser Toggle (E)",
+        PencilButtonMapping::None => "None",
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label(*value))
+        .show_ui(ui, |ui| {
+            for opt in [
+                PencilButtonMapping::RightClick,
+                PencilButtonMapping::Undo,
+                PencilButtonMapping::EraserKey,
+                PencilButtonMapping::None,
+            ] {
+                ui.selectable_value(value, opt, label(opt));
+            }
+        });
 }
 
 fn main() -> Result<()> {
@@ -48,15 +169,15 @@ fn main() -> Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([460.0, 320.0])
-            .with_min_inner_size([380.0, 260.0]),
+            .with_inner_size([520.0, 420.0])
+            .with_min_inner_size([440.0, 360.0]),
         ..Default::default()
     };
 
     eframe::run_native(
         "iPad Pen Tablet Host",
         options,
-        Box::new(|_cc| Ok(Box::<HostApp>::default())),
+        Box::new(|_cc| Ok(Box::new(HostApp::new()))),
     )
     .map_err(|err| anyhow::anyhow!("failed to launch host UI: {err}"))
 }
