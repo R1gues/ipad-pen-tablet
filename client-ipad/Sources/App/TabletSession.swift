@@ -2,6 +2,11 @@ import CoreVideo
 import Foundation
 import Observation
 
+private struct SendablePixelBuffer: @unchecked Sendable {
+    // VideoToolbox hands over an immutable CVPixelBuffer retained by CoreVideo.
+    let buffer: CVPixelBuffer
+}
+
 @MainActor
 @Observable
 final class TabletSession {
@@ -21,11 +26,14 @@ final class TabletSession {
     private var penSeq: UInt32 = 0
     private let startTime = DispatchTime.now()
 
-    var onPixelBuffer: (@Sendable (CVPixelBuffer) -> Void)?
+    var onPixelBuffer: ((CVPixelBuffer) -> Void)?
 
     func start() {
         let newDecoder = H264Decoder { [weak self] pixelBuffer in
-            self?.onPixelBuffer?(pixelBuffer)
+            let box = SendablePixelBuffer(buffer: pixelBuffer)
+            Task { @MainActor [weak self] in
+                self?.onPixelBuffer?(box.buffer)
+            }
         }
         decoder = newDecoder
 

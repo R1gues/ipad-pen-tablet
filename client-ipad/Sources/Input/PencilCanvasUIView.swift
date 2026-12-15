@@ -55,9 +55,7 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         addInteraction(pencilInteraction)
 
         session.onPixelBuffer = { [weak self] pixelBuffer in
-            Task { @MainActor [weak self] in
-                self?.renderFrame(pixelBuffer)
-            }
+            self?.renderFrame(pixelBuffer)
         }
     }
 
@@ -251,7 +249,7 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         true
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         !isPencilInContact
     }
 
