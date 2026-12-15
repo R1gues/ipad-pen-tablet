@@ -1,0 +1,18 @@
+[package]
+name = "ipad-pen-host"
+version = "0.1.0"
+edition = "2021"
+description = "Windows host for iPad Air M3 + Apple Pencil Pro drawing tablet streaming"
+
+[dependencies]
+anyhow = "1.0"
+eframe = "0.31"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

@@ -1,0 +1,61 @@
+name: Build iPad Client (.ipa)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "client-ipad/**"
+      - ".github/workflows/build-ipad.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "client-ipad/**"
+      - ".github/workflows/build-ipad.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: client-ipad
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project iPadPenClient.xcodeproj \
+            -scheme iPadPenClient \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned .ipa
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -r build/Build/Products/Release-iphoneos/iPadPenClient.app build/ipa/Payload/
+          cd build/ipa
+          zip -r ../iPadPenClient-unsigned.ipa Payload
+
+      - name: Upload unsigned .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPadPenClient-unsigned
+          path: client-ipad/build/iPadPenClient-unsigned.ipa
+          retention-days: 30

@@ -1,0 +1,19 @@
+# Rust
+/host-windows/target/
+**/*.rs.bk
+
+# Xcode / iOS
+client-ipad/*.xcodeproj/
+client-ipad/build/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+DerivedData/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
