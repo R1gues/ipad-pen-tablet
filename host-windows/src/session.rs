@@ -325,7 +325,9 @@ fn run_input_receiver(
         let header = match read_frame(&mut stream, &mut payload) {
             Ok(h) => h,
             Err(err) => {
-                warn!(error = %err, "Input receiver disconnected");
+                if session_alive.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                    warn!(error = %err, "Input receiver disconnected");
+                }
                 break;
             }
         };

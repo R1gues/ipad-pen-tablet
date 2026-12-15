@@ -1,19 +1,25 @@
 //! Low-latency Windows Media Foundation H.264 encoder (hardware MFT with software fallback).
 
+use std::collections::VecDeque;
+
 use thiserror::Error;
 use windows::core::{Interface, VARIANT};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFMediaBuffer, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
-    MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+    IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFTransform, MEError,
+    METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFShutdown, MFStartup, MFTEnumEx, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+    MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
@@ -39,10 +45,13 @@ pub enum EncodeError {
 /// falling back automatically to the built-in Windows synchronous H.264 MFT if needed.
 pub struct MfH264Encoder {
     transform: IMFTransform,
+    event_gen: Option<IMFMediaEventGenerator>,
     codec_api: Option<ICodecAPI>,
     mft_provides_samples: bool,
     output_buf_size: u32,
     frame_duration_100ns: i64,
+    pending_need_input: u32,
+    pending_outputs: VecDeque<EncodedFrame>,
     /// Human-readable name of the active encoder backend.
     pub backend_name: String,
 }
@@ -57,10 +66,12 @@ impl MfH264Encoder {
 
             let (transform, backend_name) = create_h264_mft()?;
 
-            // Unlock asynchronous hardware MFTs if required.
+            // Unlock asynchronous hardware MFTs and obtain their event generator.
+            let mut event_gen: Option<IMFMediaEventGenerator> = None;
             if let Ok(attrs) = transform.GetAttributes() {
                 if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
-                    let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+                    attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                    event_gen = Some(transform.cast::<IMFMediaEventGenerator>()?);
                 }
             }
 
@@ -99,8 +110,9 @@ impl MfH264Encoder {
             transform.SetInputType(0, &in_type, 0)?;
 
             let out_stream_info = transform.GetOutputStreamInfo(0)?;
-            let mft_provides_samples =
-                (out_stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+            let provides_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+            let mft_provides_samples = (out_stream_info.dwFlags & provides_mask) != 0;
             let output_buf_size = out_stream_info.cbSize.max(width * height);
 
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -108,10 +120,13 @@ impl MfH264Encoder {
 
             Ok(Self {
                 transform,
+                event_gen,
                 codec_api,
                 mft_provides_samples,
                 output_buf_size,
                 frame_duration_100ns: 10_000_000 / i64::from(fps.max(1)),
+                pending_need_input: 0,
+                pending_outputs: VecDeque::new(),
                 backend_name,
             })
         }
@@ -145,9 +160,72 @@ impl MfH264Encoder {
             sample.SetSampleTime(pts_100ns)?;
             sample.SetSampleDuration(self.frame_duration_100ns)?;
 
-            self.transform.ProcessInput(0, &sample, 0)?;
-            self.drain_output()
+            if self.event_gen.is_some() {
+                // Async MFT protocol: wait for METransformNeedInput before ProcessInput.
+                while self.pending_need_input == 0 {
+                    self.pump_next_event(true)?;
+                }
+                self.pending_need_input -= 1;
+                self.transform.ProcessInput(0, &sample, 0)?;
+
+                // Drain any immediately queued events; if no output yet, wait for either
+                // METransformHaveOutput (encoded frame ready) or METransformNeedInput
+                // (encoder wants another frame in its pipeline during initial warmup).
+                while self.pump_next_event(false)? {}
+                if self.pending_outputs.is_empty() && self.pending_need_input == 0 {
+                    while self.pending_outputs.is_empty() && self.pending_need_input == 0 {
+                        self.pump_next_event(true)?;
+                    }
+                    while self.pump_next_event(false)? {}
+                }
+
+                Ok(self.pending_outputs.pop_front())
+            } else {
+                // Synchronous MFT protocol.
+                self.transform.ProcessInput(0, &sample, 0)?;
+                self.drain_output()
+            }
         }
+    }
+
+    /// Reads one event from the async MFT's `IMFMediaEventGenerator`.
+    /// Returns `Ok(true)` if an event was processed, `Ok(false)` when `blocking == false`
+    /// and no event is currently queued.
+    unsafe fn pump_next_event(&mut self, blocking: bool) -> Result<bool, EncodeError> {
+        let Some(ref event_gen) = self.event_gen else {
+            return Ok(false);
+        };
+        let flags = if blocking {
+            MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
+        } else {
+            MF_EVENT_FLAG_NO_WAIT
+        };
+
+        let event = match event_gen.GetEvent(flags) {
+            Ok(ev) => ev,
+            Err(err) if !blocking && err.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                return Ok(false);
+            }
+            Err(err) => return Err(EncodeError::Windows(err)),
+        };
+
+        let event_type = event.GetType()?;
+        if event_type == METransformNeedInput.0 as u32 {
+            self.pending_need_input += 1;
+        } else if event_type == METransformHaveOutput.0 as u32 {
+            if let Some(frame) = self.drain_output()? {
+                self.pending_outputs.push_back(frame);
+            }
+        } else if event_type == MEError.0 as u32 {
+            let status = event.GetStatus()?;
+            if status.is_err() {
+                return Err(EncodeError::Windows(windows::core::Error::from(status)));
+            }
+        } else if event_type == METransformDrainComplete.0 as u32 {
+            // Ignored during normal streaming.
+        }
+
+        Ok(true)
     }
 
     unsafe fn drain_output(&mut self) -> Result<Option<EncodedFrame>, EncodeError> {
@@ -178,6 +256,18 @@ impl MfH264Encoder {
 
         if let Err(err) = res {
             if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                return Ok(None);
+            }
+            if err.code() == MF_E_TRANSFORM_STREAM_CHANGE {
+                if let Ok(new_type) = self.transform.GetOutputAvailableType(0, 0) {
+                    self.transform.SetOutputType(0, &new_type, 0)?;
+                    let info = self.transform.GetOutputStreamInfo(0)?;
+                    let provides_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                        as u32;
+                    self.mft_provides_samples = (info.dwFlags & provides_mask) != 0;
+                    self.output_buf_size = info.cbSize.max(self.output_buf_size);
+                }
                 return Ok(None);
             }
             return Err(EncodeError::Windows(err));
@@ -218,9 +308,9 @@ unsafe fn create_h264_mft() -> Result<(IMFTransform, String), EncodeError> {
     };
 
     // Prefer hardware MFT (NVENC / AMF / Intel QSV), fall back to synchronous software MFT.
-    for (flags, label) in [
+    for (flags, fallback_label) in [
         (
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
             "Hardware H.264 MFT",
         ),
         (
@@ -243,10 +333,12 @@ unsafe fn create_h264_mft() -> Result<(IMFTransform, String), EncodeError> {
             && !activates_ptr.is_null()
         {
             let slice = std::slice::from_raw_parts(activates_ptr, count as usize);
-            let mut activated: Option<IMFTransform> = None;
+            let mut activated: Option<(IMFTransform, String)> = None;
             for act in slice.iter().flatten() {
                 if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
-                    activated = Some(mft);
+                    let friendly =
+                        read_friendly_name(act).unwrap_or_else(|| fallback_label.to_owned());
+                    activated = Some((mft, friendly));
                     break;
                 }
             }
@@ -256,13 +348,35 @@ unsafe fn create_h264_mft() -> Result<(IMFTransform, String), EncodeError> {
             }
             CoTaskMemFree(Some(activates_ptr.cast()));
 
-            if let Some(mft) = activated {
-                return Ok((mft, label.to_owned()));
+            if let Some(result) = activated {
+                return Ok(result);
             }
         }
     }
 
     Err(EncodeError::NoEncoderFound)
+}
+
+unsafe fn read_friendly_name(activate: &IMFActivate) -> Option<String> {
+    let mut len = 0u32;
+    activate
+        .GetStringLength(&MFT_FRIENDLY_NAME_Attribute)
+        .ok()
+        .map(|l| len = l)?;
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    activate
+        .GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, None)
+        .ok()?;
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..end]).trim().to_owned();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 #[inline]
