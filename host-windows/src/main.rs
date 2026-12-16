@@ -7,9 +7,15 @@ use eframe::egui;
 
 use ipad_pen_host::capture::dxgi::{enumerate_monitors, MonitorInfo};
 use ipad_pen_host::input::windows_ink::PencilButtonMapping;
-use ipad_pen_host::session::{SessionConfig, SessionHandle, SessionStats};
+use ipad_pen_host::session::{ConnectionMode, SessionConfig, SessionHandle, SessionStats};
+use ipad_pen_host::transport::wifi::{
+    clear_paired_tokens, detect_local_ipv4, generate_pairing_pin, DEFAULT_WIFI_PORT,
+};
 
 struct HostApp {
+    connection_mode: ConnectionMode,
+    wifi_pin: String,
+    local_ip: String,
     monitors: Vec<MonitorInfo>,
     selected_monitor: usize,
     target_fps: u32,
@@ -22,7 +28,12 @@ struct HostApp {
 impl HostApp {
     fn new() -> Self {
         let monitors = enumerate_monitors().unwrap_or_default();
+        let local_ip =
+            detect_local_ipv4().map_or_else(|| "Unavailable".to_owned(), |ip| ip.to_string());
         Self {
+            connection_mode: ConnectionMode::Usb,
+            wifi_pin: generate_pairing_pin(),
+            local_ip,
             monitors,
             selected_monitor: 0,
             target_fps: 60,
@@ -40,6 +51,8 @@ impl HostApp {
             .map_or((0, 0), |m| (m.adapter_index, m.output_index));
 
         let config = SessionConfig {
+            connection_mode: self.connection_mode,
+            wifi_pin: self.wifi_pin.clone(),
             adapter_index,
             output_index,
             target_fps: self.target_fps,
@@ -88,9 +101,47 @@ impl eframe::App for HostApp {
             });
 
             ui.add_space(10.0);
-            ui.heading("Display & Stream Settings");
+            ui.heading("Connection & Stream Settings");
 
             ui.add_enabled_ui(!is_running, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Connection:");
+                    ui.selectable_value(
+                        &mut self.connection_mode,
+                        ConnectionMode::Usb,
+                        "USB-C Cable",
+                    );
+                    ui.selectable_value(
+                        &mut self.connection_mode,
+                        ConnectionMode::Wifi,
+                        "Wireless (Wi-Fi)",
+                    );
+                });
+
+                if self.connection_mode == ConnectionMode::Wifi {
+                    ui.add_space(4.0);
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Local IP: {}:{}", self.local_ip, DEFAULT_WIFI_PORT));
+                            if ui.button("Refresh IP").clicked() {
+                                self.local_ip = detect_local_ipv4()
+                                    .map_or_else(|| "Unavailable".to_owned(), |ip| ip.to_string());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Pairing PIN:");
+                            ui.monospace(egui::RichText::new(&self.wifi_pin).strong().size(18.0));
+                            if ui.button("New PIN").clicked() {
+                                self.wifi_pin = generate_pairing_pin();
+                            }
+                            if ui.button("Forget Paired iPads").clicked() {
+                                clear_paired_tokens();
+                            }
+                        });
+                    });
+                }
+
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Monitor:");
                     let current_label = self.monitors.get(self.selected_monitor).map_or_else(
@@ -134,8 +185,14 @@ impl eframe::App for HostApp {
                     if ui.button("Stop Streaming").clicked() {
                         self.stop_session();
                     }
-                } else if ui.button("Start USB-C Streaming").clicked() {
-                    self.start_session();
+                } else {
+                    let start_label = match self.connection_mode {
+                        ConnectionMode::Usb => "Start USB-C Streaming",
+                        ConnectionMode::Wifi => "Start Wireless (Wi-Fi) Server",
+                    };
+                    if ui.button(start_label).clicked() {
+                        self.start_session();
+                    }
                 }
             });
         });
@@ -169,8 +226,8 @@ fn main() -> Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 420.0])
-            .with_min_inner_size([440.0, 360.0]),
+            .with_inner_size([540.0, 500.0])
+            .with_min_inner_size([460.0, 440.0]),
         ..Default::default()
     };
 

@@ -1,6 +1,6 @@
-//! Background USB-C streaming + Windows Ink input session supervisor.
+//! Background USB-C & Wireless (Wi-Fi) streaming + Windows Ink input session supervisor.
 
-use std::io::BufWriter;
+use std::io::{self, BufWriter};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,14 +15,27 @@ use crate::input::windows_ink::{
     inject_action, MonitorRect, PencilButtonMapping, WindowsInkInjector,
 };
 use crate::protocol::{
-    read_frame, write_frame, write_video_frame, ActionEvent, MessageType, PenEvent, StreamConfig,
-    VideoFrameHeader, DEFAULT_USB_PORT,
+    read_frame, write_frame, write_video_frame, ActionEvent, FrameHeader, MessageType, PenEvent,
+    StreamConfig, VideoFrameHeader, DEFAULT_USB_PORT,
+};
+use crate::transport::crypto::{
+    server_handshake, EncryptedFrameReader, EncryptedFrameWriter, SessionKeys,
 };
 use crate::transport::usbmux;
+use crate::transport::wifi::{self, bind_wifi_listener, MdnsAdvertiser, DEFAULT_WIFI_PORT};
+
+/// Transport mode selected by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionMode {
+    Usb,
+    Wifi,
+}
 
 /// User-selected configuration for a streaming session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
+    pub connection_mode: ConnectionMode,
+    pub wifi_pin: String,
     pub adapter_index: u32,
     pub output_index: u32,
     pub target_fps: u32,
@@ -118,6 +131,18 @@ fn supervisor_loop(
     stop: &Arc<AtomicBool>,
     stats: &Arc<Mutex<SessionStats>>,
 ) {
+    match config.connection_mode {
+        ConnectionMode::Usb => usb_supervisor_loop(config, stop, stats),
+        ConnectionMode::Wifi => wifi_supervisor_loop(config, stop, stats),
+    }
+    set_state(stats, "Stopped");
+}
+
+fn usb_supervisor_loop(
+    config: &SessionConfig,
+    stop: &Arc<AtomicBool>,
+    stats: &Arc<Mutex<SessionStats>>,
+) {
     while !stop.load(Ordering::Relaxed) {
         let devices = match usbmux::list_usb_devices() {
             Ok(list) => list,
@@ -158,7 +183,7 @@ fn supervisor_loop(
         };
 
         info!(device_id = device.device_id, "Connected to iPad over USB-C");
-        if let Err(err) = run_connected_session(stream, config, stop, stats) {
+        if let Err(err) = run_connected_session(stream, None, "USB-C", config, stop, stats) {
             warn!(error = %err, "Streaming session ended");
             set_state(stats, format!("Disconnected: {err} — reconnecting..."));
         }
@@ -167,12 +192,149 @@ fn supervisor_loop(
             thread::sleep(Duration::from_millis(500));
         }
     }
+}
 
-    set_state(stats, "Stopped");
+fn wifi_supervisor_loop(
+    config: &SessionConfig,
+    stop: &Arc<AtomicBool>,
+    stats: &Arc<Mutex<SessionStats>>,
+) {
+    let listener = match bind_wifi_listener(DEFAULT_WIFI_PORT) {
+        Ok(l) => l,
+        Err(err) => {
+            set_state(
+                stats,
+                format!("Failed to bind Wi-Fi TCP port {DEFAULT_WIFI_PORT}: {err}"),
+            );
+            return;
+        }
+    };
+
+    let _mdns = MdnsAdvertiser::start(DEFAULT_WIFI_PORT);
+    let local_ip = wifi::detect_local_ipv4().map_or_else(|| "LAN".to_owned(), |ip| ip.to_string());
+
+    while !stop.load(Ordering::Relaxed) {
+        set_state(
+            stats,
+            format!(
+                "Waiting for iPad over Wi-Fi ({local_ip}:{DEFAULT_WIFI_PORT} • PIN: {})...",
+                config.wifi_pin
+            ),
+        );
+
+        let accepted = loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match listener.accept() {
+                Ok((stream, addr)) => break Some((stream, addr)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => {
+                    warn!(error = %err, "Wi-Fi accept error");
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        };
+
+        let Some((mut stream, addr)) = accepted else {
+            continue;
+        };
+
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+
+        set_state(stats, format!("Authenticating iPad ({addr})..."));
+        let paired_tokens = wifi::load_paired_tokens();
+        let handshake = match server_handshake(&mut stream, &config.wifi_pin, &paired_tokens) {
+            Ok(res) => res,
+            Err(err) => {
+                warn!(error = %err, peer = %addr, "Wi-Fi handshake failed");
+                set_state(stats, format!("Wi-Fi auth failed ({err}) — waiting..."));
+                thread::sleep(Duration::from_millis(600));
+                continue;
+            }
+        };
+
+        if let Some(new_token) = handshake.new_pairing_token {
+            wifi::save_paired_token(&new_token);
+            info!(peer = %addr, "Paired new iPad over Wi-Fi");
+        }
+        let _ = stream.set_read_timeout(None);
+
+        info!(peer = %addr, "Connected to iPad over encrypted Wi-Fi");
+        if let Err(err) = run_connected_session(
+            stream,
+            Some(handshake.keys),
+            "Wi-Fi (Encrypted)",
+            config,
+            stop,
+            stats,
+        ) {
+            warn!(error = %err, "Wi-Fi streaming session ended");
+            set_state(stats, format!("Disconnected: {err} — waiting for iPad..."));
+        }
+
+        if !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
+}
+
+enum SessionWriter {
+    Plain(BufWriter<TcpStream>),
+    Encrypted(EncryptedFrameWriter<BufWriter<TcpStream>>),
+}
+
+impl SessionWriter {
+    fn write_frame(&mut self, msg_type: MessageType, payload: &[u8]) -> anyhow::Result<()> {
+        match self {
+            Self::Plain(w) => write_frame(w, msg_type, payload)?,
+            Self::Encrypted(w) => w.write_frame(msg_type, payload)?,
+        }
+        Ok(())
+    }
+
+    fn write_video_frame(
+        &mut self,
+        video_header: VideoFrameHeader,
+        bitstream: &[u8],
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Plain(w) => write_video_frame(w, video_header, bitstream)?,
+            Self::Encrypted(w) => w.write_video_frame(video_header, bitstream)?,
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => std::io::Write::flush(w),
+            Self::Encrypted(w) => w.flush(),
+        }
+    }
+}
+
+enum SessionReader {
+    Plain(TcpStream),
+    Encrypted(EncryptedFrameReader<TcpStream>),
+}
+
+impl SessionReader {
+    fn read_frame(&mut self, payload: &mut Vec<u8>) -> anyhow::Result<FrameHeader> {
+        match self {
+            Self::Plain(r) => Ok(read_frame(r, payload)?),
+            Self::Encrypted(r) => Ok(r.read_frame(payload)?),
+        }
+    }
 }
 
 fn run_connected_session(
     stream: TcpStream,
+    crypto_keys: Option<SessionKeys>,
+    transport_label: &str,
     config: &SessionConfig,
     stop: &Arc<AtomicBool>,
     stats: &Arc<Mutex<SessionStats>>,
@@ -186,13 +348,25 @@ fn run_connected_session(
     let mut encoder = MfH264Encoder::new(width, height, config.target_fps, bitrate_bps)?;
 
     if let Ok(mut guard) = stats.lock() {
-        guard.state = "Connected over USB-C — streaming".to_owned();
+        guard.state = format!("Connected over {transport_label} — streaming");
         guard.encoder_backend = encoder.backend_name.clone();
         guard.stream_resolution = format!("{width}x{height} @ {} fps", config.target_fps);
     }
 
     let reader_stream = stream.try_clone()?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, stream);
+    let shutdown_handle = stream.try_clone()?;
+    let buf_writer = BufWriter::with_capacity(256 * 1024, stream);
+
+    let (mut writer, reader) = match crypto_keys {
+        Some(keys) => (
+            SessionWriter::Encrypted(EncryptedFrameWriter::new(buf_writer, &keys.host_to_ipad)),
+            SessionReader::Encrypted(EncryptedFrameReader::new(reader_stream, &keys.ipad_to_host)),
+        ),
+        None => (
+            SessionWriter::Plain(buf_writer),
+            SessionReader::Plain(reader_stream),
+        ),
+    };
 
     let stream_cfg = StreamConfig {
         width: width as u16,
@@ -201,8 +375,8 @@ fn run_connected_session(
         codec: StreamConfig::CODEC_H264,
         bitrate_kbps: config.bitrate_mbps * 1000,
     };
-    write_frame(&mut writer, MessageType::StreamConfig, &stream_cfg.encode())?;
-    std::io::Write::flush(&mut writer)?;
+    writer.write_frame(MessageType::StreamConfig, &stream_cfg.encode())?;
+    writer.flush()?;
 
     let session_alive = Arc::new(AtomicBool::new(true));
     let idr_requested = Arc::new(AtomicBool::new(true));
@@ -216,7 +390,7 @@ fn run_connected_session(
 
     let input_thread = thread::spawn(move || {
         run_input_receiver(
-            reader_stream,
+            reader,
             monitor_rect,
             squeeze_mapping,
             double_tap_mapping,
@@ -268,8 +442,8 @@ fn run_connected_session(
                         0
                     },
                 };
-                write_video_frame(&mut writer, header, &encoded.data)?;
-                std::io::Write::flush(&mut writer)?;
+                writer.write_video_frame(header, &encoded.data)?;
+                writer.flush()?;
 
                 fps_frame_count += 1;
                 let elapsed = fps_window_start.elapsed();
@@ -291,7 +465,7 @@ fn run_connected_session(
     })();
 
     session_alive.store(false, Ordering::Relaxed);
-    let _ = writer.get_ref().shutdown(std::net::Shutdown::Both);
+    let _ = shutdown_handle.shutdown(std::net::Shutdown::Both);
     let _ = input_thread.join();
 
     loop_result
@@ -299,7 +473,7 @@ fn run_connected_session(
 
 #[allow(clippy::too_many_arguments)]
 fn run_input_receiver(
-    mut stream: TcpStream,
+    mut reader: SessionReader,
     monitor: MonitorRect,
     squeeze_mapping: PencilButtonMapping,
     double_tap_mapping: PencilButtonMapping,
@@ -322,7 +496,7 @@ fn run_input_receiver(
     let mut pen_count = 0u32;
 
     while !stop.load(Ordering::Relaxed) && session_alive.load(Ordering::Relaxed) {
-        let header = match read_frame(&mut stream, &mut payload) {
+        let header = match reader.read_frame(&mut payload) {
             Ok(h) => h,
             Err(err) => {
                 if session_alive.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {

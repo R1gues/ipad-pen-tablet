@@ -27,7 +27,9 @@ enum WindowsKeyCatalog {
         "Function",
         "Control",
         "Symbols",
+        "Navigation",
         "Arrows",
+        "Numpad",
     ]
 
     static let allKeys: [WindowsKeyOption] = {
@@ -79,13 +81,28 @@ enum WindowsKeyCatalog {
 
         // Symbols
         list.append(contentsOf: [
+            WindowsKeyOption(vkCode: 0xC0, name: "`", category: "Symbols"),
             WindowsKeyOption(vkCode: 0xDB, name: "[", category: "Symbols"),
             WindowsKeyOption(vkCode: 0xDD, name: "]", category: "Symbols"),
+            WindowsKeyOption(vkCode: 0xBA, name: ";", category: "Symbols"),
+            WindowsKeyOption(vkCode: 0xDE, name: "'", category: "Symbols"),
+            WindowsKeyOption(vkCode: 0xDC, name: "\\", category: "Symbols"),
             WindowsKeyOption(vkCode: 0xBD, name: "-", category: "Symbols"),
             WindowsKeyOption(vkCode: 0xBB, name: "=", category: "Symbols"),
             WindowsKeyOption(vkCode: 0xBC, name: ",", category: "Symbols"),
             WindowsKeyOption(vkCode: 0xBE, name: ".", category: "Symbols"),
             WindowsKeyOption(vkCode: 0xBF, name: "/", category: "Symbols"),
+        ])
+
+        // Navigation
+        list.append(contentsOf: [
+            WindowsKeyOption(vkCode: 0x24, name: "Home", category: "Navigation"),
+            WindowsKeyOption(vkCode: 0x23, name: "End", category: "Navigation"),
+            WindowsKeyOption(vkCode: 0x21, name: "PgUp", category: "Navigation"),
+            WindowsKeyOption(vkCode: 0x22, name: "PgDn", category: "Navigation"),
+            WindowsKeyOption(vkCode: 0x2D, name: "Ins", category: "Navigation"),
+            WindowsKeyOption(vkCode: 0x2C, name: "PrtSc", category: "Navigation"),
+            WindowsKeyOption(vkCode: 0x14, name: "Caps", category: "Navigation"),
         ])
 
         // Arrows
@@ -94,6 +111,24 @@ enum WindowsKeyCatalog {
             WindowsKeyOption(vkCode: 0x26, name: "Up", category: "Arrows"),
             WindowsKeyOption(vkCode: 0x27, name: "Right", category: "Arrows"),
             WindowsKeyOption(vkCode: 0x28, name: "Down", category: "Arrows"),
+        ])
+
+        // Numpad
+        for digit in 0..<10 {
+            list.append(
+                WindowsKeyOption(
+                    vkCode: UInt16(0x60 + digit),
+                    name: "Num\(digit)",
+                    category: "Numpad"
+                )
+            )
+        }
+        list.append(contentsOf: [
+            WindowsKeyOption(vkCode: 0x6B, name: "Num+", category: "Numpad"),
+            WindowsKeyOption(vkCode: 0x6D, name: "Num-", category: "Numpad"),
+            WindowsKeyOption(vkCode: 0x6A, name: "Num*", category: "Numpad"),
+            WindowsKeyOption(vkCode: 0x6F, name: "Num/", category: "Numpad"),
+            WindowsKeyOption(vkCode: 0x6E, name: "Num.", category: "Numpad"),
         ])
 
         return list

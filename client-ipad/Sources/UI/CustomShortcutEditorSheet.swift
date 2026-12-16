@@ -142,12 +142,25 @@ struct CustomShortcutEditorSheet: View {
                             .foregroundStyle(Color.accentColor)
                     }
 
-                    Picker("Category", selection: $selectedCategory) {
-                        ForEach(WindowsKeyCatalog.categories, id: \.self) { cat in
-                            Text(cat).tag(cat)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(WindowsKeyCatalog.categories, id: \.self) { cat in
+                                let active = selectedCategory == cat
+                                Button {
+                                    selectedCategory = cat
+                                } label: {
+                                    Text(cat)
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(active ? Color.accentColor : Color.secondary.opacity(0.18))
+                                        .foregroundStyle(active ? .white : .primary)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
-                    .pickerStyle(.segmented)
 
                     let keys = WindowsKeyCatalog.keys(in: selectedCategory)
                     LazyVGrid(

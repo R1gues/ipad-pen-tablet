@@ -23,9 +23,6 @@ struct CustomShortcutsPanelView: View {
             .buttonStyle(.bordered)
             .labelStyle(.iconOnly)
         }
-        .padding(.vertical, 12)
-        .padding(.horizontal, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 }
 

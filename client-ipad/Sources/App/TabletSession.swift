@@ -2,6 +2,18 @@ import CoreVideo
 import Foundation
 import Observation
 
+enum ConnectionMode: String, CaseIterable, Sendable {
+    case usb
+    case wifi
+
+    var title: String {
+        switch self {
+        case .usb: "USB-C Cable"
+        case .wifi: "Wireless (Wi-Fi)"
+        }
+    }
+}
+
 private struct SendablePixelBuffer: @unchecked Sendable {
     // VideoToolbox hands over an immutable CVPixelBuffer retained by CoreVideo.
     let buffer: CVPixelBuffer
@@ -10,6 +22,7 @@ private struct SendablePixelBuffer: @unchecked Sendable {
 @MainActor
 @Observable
 final class TabletSession {
+    var connectionMode: ConnectionMode = .usb
     var isConnected = false
     var statusText = "Starting USB-C listener..."
     var streamWidth: Int = 1920
@@ -23,8 +36,16 @@ final class TabletSession {
     var pressureCurve: PressureCurve = PressureCurve.load()
     var customShortcuts: [CustomShortcutSlot] = CustomShortcutStore.load()
 
+    var discoveredHosts: [DiscoveredWiFiHost] = []
+    var manualWiFiIP: String = UserDefaults.standard.string(forKey: "com.local.ipadpentablet.lastWiFiIP") ?? ""
+    var showPinPrompt = false
+    var pinPromptError: String?
+    private var pendingWiFiHost: DiscoveredWiFiHost?
+    private var pendingManualConnect = false
+
     let telemetry = PencilTelemetry()
     let usbServer = USBServer()
+    let wifiClient = WiFiClient()
     private var decoder: H264Decoder?
     private var penSeq: UInt32 = 0
     private let startTime = DispatchTime.now()
@@ -42,11 +63,11 @@ final class TabletSession {
 
         usbServer.onConnectionStateChanged = { [weak self] connected, text in
             Task { @MainActor [weak self] in
-                self?.isConnected = connected
-                self?.statusText = text
+                guard let self, self.connectionMode == .usb else { return }
+                self.isConnected = connected
+                self.statusText = text
             }
         }
-
         usbServer.onStreamConfig = { [weak self] config in
             Task { @MainActor [weak self] in
                 self?.streamWidth = Int(config.width)
@@ -54,17 +75,101 @@ final class TabletSession {
                 self?.streamFps = Int(config.fps)
             }
         }
-
         usbServer.onVideoFrame = { annexB, _ in
             newDecoder.decodeAnnexB(annexB)
         }
 
-        usbServer.start()
+        wifiClient.onDiscoveredHostsChanged = { [weak self] hosts in
+            Task { @MainActor [weak self] in
+                self?.discoveredHosts = hosts
+            }
+        }
+        wifiClient.onConnectionStateChanged = { [weak self] connected, text in
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionMode == .wifi else { return }
+                self.isConnected = connected
+                self.statusText = text
+            }
+        }
+        wifiClient.onPinRequired = { [weak self] _, errorMsg in
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionMode == .wifi else { return }
+                self.pinPromptError = errorMsg
+                self.showPinPrompt = true
+            }
+        }
+        wifiClient.onStreamConfig = { [weak self] config in
+            Task { @MainActor [weak self] in
+                self?.streamWidth = Int(config.width)
+                self?.streamHeight = Int(config.height)
+                self?.streamFps = Int(config.fps)
+            }
+        }
+        wifiClient.onVideoFrame = { annexB, _ in
+            newDecoder.decodeAnnexB(annexB)
+        }
+
+        applyConnectionMode(connectionMode)
     }
 
     func stop() {
         usbServer.stop()
+        wifiClient.disconnect()
+        wifiClient.stopBrowsing()
         decoder = nil
+    }
+
+    func setConnectionMode(_ mode: ConnectionMode) {
+        guard mode != connectionMode else { return }
+        connectionMode = mode
+        isConnected = false
+        applyConnectionMode(mode)
+    }
+
+    private func applyConnectionMode(_ mode: ConnectionMode) {
+        switch mode {
+        case .usb:
+            wifiClient.disconnect()
+            wifiClient.stopBrowsing()
+            statusText = "Listening on USB-C port \(WireConstants.defaultUSBPort)..."
+            usbServer.start()
+        case .wifi:
+            usbServer.stop()
+            statusText = "Searching for Windows Host on local Wi-Fi..."
+            wifiClient.startBrowsing()
+        }
+    }
+
+    func connectWiFi(to host: DiscoveredWiFiHost, pin: String? = nil) {
+        pendingWiFiHost = host
+        pendingManualConnect = false
+        pinPromptError = nil
+        wifiClient.connect(to: host, pin: pin)
+    }
+
+    func connectWiFiManual(pin: String? = nil) {
+        let trimmed = manualWiFiIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        UserDefaults.standard.set(trimmed, forKey: "com.local.ipadpentablet.lastWiFiIP")
+        pendingWiFiHost = nil
+        pendingManualConnect = true
+        pinPromptError = nil
+        wifiClient.connectManual(ipAddress: trimmed, pin: pin)
+    }
+
+    func submitWiFiPin(_ pin: String) {
+        showPinPrompt = false
+        if let host = pendingWiFiHost {
+            wifiClient.connect(to: host, pin: pin)
+        } else if pendingManualConnect {
+            wifiClient.connectManual(ipAddress: manualWiFiIP, pin: pin)
+        }
+    }
+
+    func disconnectWiFi() {
+        wifiClient.disconnect()
+        isConnected = false
+        statusText = "Disconnected — select a Windows Host on Wi-Fi"
     }
 
     func sendPenEvent(
@@ -102,12 +207,21 @@ final class TabletSession {
             tiltY: clampedTiltY,
             twist: normTwist
         )
-        usbServer.send(packet.encodeFrame())
+        sendFrame(packet.encodeFrame())
     }
 
     func sendAction(_ kind: ActionKind, modifiers: UInt8 = 0, vkCode: UInt16 = 0) {
         let packet = ActionEventPacket(kind: kind, modifiers: modifiers, vkCode: vkCode)
-        usbServer.send(packet.encodeFrame())
+        sendFrame(packet.encodeFrame())
+    }
+
+    private func sendFrame(_ data: Data) {
+        switch connectionMode {
+        case .usb:
+            usbServer.send(data)
+        case .wifi:
+            wifiClient.send(data)
+        }
     }
 
     func resetViewport() {

@@ -53,9 +53,6 @@ struct ShortcutSidebarView: View {
                 .labelStyle(.iconOnly)
             }
         }
-        .padding(.vertical, 12)
-        .padding(.horizontal, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 }
 

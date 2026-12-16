@@ -5,6 +5,7 @@ struct ContentView: View {
     @State private var showPressureSheet = false
     @State private var showShortcutEditor = false
     @State private var editingSlotIndex = 0
+    @State private var pinInput = ""
 
     var body: some View {
         ZStack {
@@ -12,34 +13,21 @@ struct ContentView: View {
                 .ignoresSafeArea()
 
             if !session.isConnected {
-                VStack(spacing: 10) {
-                    Image(systemName: "cable.connector")
-                        .font(.system(size: 40))
-                        .foregroundStyle(.secondary)
-                    Text("iPad Pen Tablet")
-                        .font(.title2.bold())
-                    Text(session.statusText)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Text("Plug into Windows via USB-C and click Start USB-C Streaming in the Windows Host app.")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(24)
-                .frame(maxWidth: 420)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                connectionOverlay
             }
 
             HStack(spacing: 8) {
                 if session.showSidebar {
-                    ShortcutSidebarView(session: session)
+                    PinnablePanelContainer(storageKey: "keysSidebar") {
+                        ShortcutSidebarView(session: session)
+                    }
                 }
                 if session.showCustomShortcuts {
-                    CustomShortcutsPanelView(session: session) { slotId in
-                        editingSlotIndex = slotId
-                        showShortcutEditor = true
+                    PinnablePanelContainer(storageKey: "customShortcuts") {
+                        CustomShortcutsPanelView(session: session) { slotId in
+                            editingSlotIndex = slotId
+                            showShortcutEditor = true
+                        }
                     }
                 }
                 Spacer()
@@ -74,8 +62,8 @@ struct ContentView: View {
                                 .frame(width: 8, height: 8)
                             Text(
                                 session.isConnected
-                                    ? "\(session.streamWidth)×\(session.streamHeight) • \(Int(session.zoomScale * 100))%"
-                                    : "USB-C Ready"
+                                    ? "\(session.connectionMode == .usb ? "USB" : "Wi-Fi") • \(session.streamWidth)×\(session.streamHeight) • \(Int(session.zoomScale * 100))%"
+                                    : (session.connectionMode == .usb ? "USB-C Ready" : "Wi-Fi Ready")
                             )
                             .font(.caption.monospaced())
                             Text(String(format: "P:%.0f", session.telemetry.pressure * 1024))
@@ -88,6 +76,15 @@ struct ContentView: View {
                     }
 
                     Spacer()
+
+                    if session.isConnected && session.connectionMode == .wifi {
+                        Button("Disconnect Wi-Fi", systemImage: "wifi.slash") {
+                            session.disconnectWiFi()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .labelStyle(.iconOnly)
+                    }
 
                     Button("Toggle HUD", systemImage: session.showHud ? "eye.slash" : "eye") {
                         session.showHud.toggle()
@@ -108,11 +105,127 @@ struct ContentView: View {
         .sheet(isPresented: $showShortcutEditor) {
             CustomShortcutEditorSheet(session: session, selectedSlotIndex: editingSlotIndex)
         }
+        .alert("Enter 6-Digit Pairing PIN", isPresented: $session.showPinPrompt) {
+            TextField("6-digit PIN from Windows Host", text: $pinInput)
+                .keyboardType(.numberPad)
+            Button("Connect") {
+                let pin = pinInput
+                pinInput = ""
+                session.submitWiFiPin(pin)
+            }
+            Button("Cancel", role: .cancel) {
+                pinInput = ""
+            }
+        } message: {
+            Text(
+                session.pinPromptError
+                    ?? "Enter the 6-digit PIN displayed in the Windows Host app. You only need to do this once."
+            )
+        }
         .onAppear {
             session.start()
         }
         .onDisappear {
             session.stop()
+        }
+    }
+
+    private var connectionOverlay: some View {
+        VStack(spacing: 14) {
+            Image(systemName: session.connectionMode == .usb ? "cable.connector" : "wifi")
+                .font(.system(size: 36))
+                .foregroundStyle(.secondary)
+
+            Text("iPad Pen Tablet")
+                .font(.title2.bold())
+
+            Picker(
+                "Connection Mode",
+                selection: Binding(
+                    get: { session.connectionMode },
+                    set: { session.setConnectionMode($0) }
+                )
+            ) {
+                ForEach(ConnectionMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(session.statusText)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            if session.connectionMode == .usb {
+                Text("Plug into Windows via USB-C and click Start USB-C Streaming in the Windows Host app.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+            } else {
+                wifiDiscoverySection
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: 440)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private var wifiDiscoverySection: some View {
+        VStack(spacing: 12) {
+            if session.discoveredHosts.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Looking for Windows Host on local Wi-Fi...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 6)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(session.discoveredHosts) { host in
+                        Button {
+                            session.connectWiFi(to: host)
+                        } label: {
+                            HStack {
+                                Image(systemName: "desktopcomputer")
+                                Text(host.name)
+                                    .font(.subheadline.bold())
+                                Spacer()
+                                if session.wifiClient.hasSavedToken(for: host.id) {
+                                    Image(systemName: "lock.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                }
+                                Text("Connect")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                TextField("Manual PC IP (e.g. 192.168.1.10)", text: $session.manualWiFiIP)
+                    .textFieldStyle(.roundedBorder)
+                    .keyboardType(.numbersAndPunctuation)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+
+                Button("Connect") {
+                    session.connectWiFiManual()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(session.manualWiFiIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }
     }
 }
