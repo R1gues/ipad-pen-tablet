@@ -45,12 +45,6 @@ struct ShortcutSidebarView: View {
             .buttonStyle(.bordered)
             .labelStyle(.iconOnly)
 
-            Button("Right Click", systemImage: "computermouse") {
-                session.sendAction(.rightClick)
-            }
-            .buttonStyle(.bordered)
-            .labelStyle(.iconOnly)
-
             if session.zoomScale > 1.01 {
                 Button("Reset Zoom", systemImage: "arrow.up.left.and.arrow.down.right") {
                     session.resetViewport()
@@ -62,7 +56,6 @@ struct ShortcutSidebarView: View {
         .padding(.vertical, 12)
         .padding(.horizontal, 8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-        .padding(.leading, 12)
     }
 }
 

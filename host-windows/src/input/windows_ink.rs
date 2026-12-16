@@ -215,8 +215,8 @@ pub fn inject_action(
     match event.kind {
         ActionKind::Squeeze => execute_button_mapping(squeeze_mapping),
         ActionKind::DoubleTap => execute_button_mapping(double_tap_mapping),
-        ActionKind::KeyDown => send_key(VIRTUAL_KEY(event.vk_code), false),
-        ActionKind::KeyUp => send_key(VIRTUAL_KEY(event.vk_code), true),
+        ActionKind::KeyDown => send_key_state(event.modifiers, VIRTUAL_KEY(event.vk_code), false),
+        ActionKind::KeyUp => send_key_state(event.modifiers, VIRTUAL_KEY(event.vk_code), true),
         ActionKind::KeyTap => send_combo(event.modifiers, VIRTUAL_KEY(event.vk_code)),
         ActionKind::RightClick => send_right_click(),
         ActionKind::Undo => send_combo(ActionEvent::MOD_CTRL, VK_Z),
@@ -250,11 +250,41 @@ fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     }
 }
 
-fn send_key(vk: VIRTUAL_KEY, key_up: bool) {
-    let input = [make_key_input(vk, key_up)];
-    // SAFETY: Standard Win32 SendInput with valid INPUT struct array.
-    unsafe {
-        let _ = SendInput(&input, size_of::<INPUT>() as i32);
+fn send_key_state(modifiers: u8, vk: VIRTUAL_KEY, key_up: bool) {
+    let mut seq = Vec::with_capacity(4);
+    if key_up {
+        if vk.0 != 0 {
+            seq.push(make_key_input(vk, true));
+        }
+        if (modifiers & ActionEvent::MOD_ALT) != 0 {
+            seq.push(make_key_input(VK_MENU, true));
+        }
+        if (modifiers & ActionEvent::MOD_SHIFT) != 0 {
+            seq.push(make_key_input(VK_SHIFT, true));
+        }
+        if (modifiers & ActionEvent::MOD_CTRL) != 0 {
+            seq.push(make_key_input(VK_CONTROL, true));
+        }
+    } else {
+        if (modifiers & ActionEvent::MOD_CTRL) != 0 {
+            seq.push(make_key_input(VK_CONTROL, false));
+        }
+        if (modifiers & ActionEvent::MOD_SHIFT) != 0 {
+            seq.push(make_key_input(VK_SHIFT, false));
+        }
+        if (modifiers & ActionEvent::MOD_ALT) != 0 {
+            seq.push(make_key_input(VK_MENU, false));
+        }
+        if vk.0 != 0 {
+            seq.push(make_key_input(vk, false));
+        }
+    }
+
+    if !seq.is_empty() {
+        // SAFETY: Standard Win32 SendInput with valid INPUT struct slice.
+        unsafe {
+            let _ = SendInput(&seq, size_of::<INPUT>() as i32);
+        }
     }
 }
 

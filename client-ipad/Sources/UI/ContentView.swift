@@ -2,6 +2,9 @@ import SwiftUI
 
 struct ContentView: View {
     @State private var session = TabletSession()
+    @State private var showPressureSheet = false
+    @State private var showShortcutEditor = false
+    @State private var editingSlotIndex = 0
 
     var body: some View {
         ZStack {
@@ -29,17 +32,37 @@ struct ContentView: View {
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 if session.showSidebar {
                     ShortcutSidebarView(session: session)
                 }
+                if session.showCustomShortcuts {
+                    CustomShortcutsPanelView(session: session) { slotId in
+                        editingSlotIndex = slotId
+                        showShortcutEditor = true
+                    }
+                }
                 Spacer()
             }
+            .padding(.leading, 12)
 
             VStack {
                 HStack(spacing: 10) {
-                    Button("Toggle Sidebar", systemImage: "sidebar.left") {
+                    Button("Toggle Keys Sidebar", systemImage: "sidebar.left") {
                         session.showSidebar.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .labelStyle(.iconOnly)
+
+                    Button("Toggle Custom Shortcuts", systemImage: "keyboard") {
+                        session.showCustomShortcuts.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(session.showCustomShortcuts ? .accentColor : nil)
+                    .labelStyle(.iconOnly)
+
+                    Button("Pressure Curve", systemImage: "point.topleft.down.curvedto.point.bottomright.up") {
+                        showPressureSheet = true
                     }
                     .buttonStyle(.bordered)
                     .labelStyle(.iconOnly)
@@ -79,6 +102,12 @@ struct ContentView: View {
             }
         }
         .statusBarHidden(true)
+        .sheet(isPresented: $showPressureSheet) {
+            PressureCurveSheetView(session: session)
+        }
+        .sheet(isPresented: $showShortcutEditor) {
+            CustomShortcutEditorSheet(session: session, selectedSlotIndex: editingSlotIndex)
+        }
         .onAppear {
             session.start()
         }

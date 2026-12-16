@@ -132,7 +132,8 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
                 let loc = sample.preciseLocation(in: self)
                 let (nx, ny) = normalizedVideoPoint(for: loc)
                 let maxForce = sample.maximumPossibleForce
-                let pressure = maxForce > 0 ? Double(min(max(sample.force / maxForce, 0), 1)) : 0.0
+                let rawPressure = maxForce > 0 ? Double(min(max(sample.force / maxForce, 0), 1)) : 0.0
+                let pressure = inContact ? session.pressureCurve.evaluate(rawPressure) : 0.0
                 let azimuth = sample.azimuthAngle(in: self)
                 let (tiltX, tiltY) = computeTiltXY(altitude: sample.altitudeAngle, azimuth: azimuth)
                 let rollDeg = Double(sample.rollAngle * 180.0 / .pi)

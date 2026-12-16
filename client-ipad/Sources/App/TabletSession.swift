@@ -18,7 +18,10 @@ final class TabletSession {
     var zoomScale: CGFloat = 1.0
     var panOffset: CGPoint = .zero
     var showSidebar = true
+    var showCustomShortcuts = false
     var showHud = true
+    var pressureCurve: PressureCurve = PressureCurve.load()
+    var customShortcuts: [CustomShortcutSlot] = CustomShortcutStore.load()
 
     let telemetry = PencilTelemetry()
     let usbServer = USBServer()
@@ -110,5 +113,17 @@ final class TabletSession {
     func resetViewport() {
         zoomScale = 1.0
         panOffset = .zero
+    }
+
+    func updatePressureCurve(_ curve: PressureCurve) {
+        let sanitized = curve.sanitized()
+        pressureCurve = sanitized
+        sanitized.save()
+    }
+
+    func updateCustomShortcut(_ slot: CustomShortcutSlot) {
+        guard customShortcuts.indices.contains(slot.id) else { return }
+        customShortcuts[slot.id] = slot
+        CustomShortcutStore.save(customShortcuts)
     }
 }
