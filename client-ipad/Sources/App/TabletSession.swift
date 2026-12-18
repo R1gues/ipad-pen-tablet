@@ -37,6 +37,9 @@ final class TabletSession {
     var panOffset: CGPoint = .zero
     var rotationRadians: CGFloat = 0.0
     var touchGesturesLocked = false
+    var touchAsMouseEnabled = false
+    var twoFingerScrollEnabled = false
+    var showTouchPanel = false
     var isKeyboardPresented = false
     var showSidebar = true
     var showCustomShortcuts = false
@@ -301,6 +304,18 @@ final class TabletSession {
 
     func sendAction(_ kind: ActionKind, modifiers: UInt8 = 0, vkCode: UInt16 = 0) {
         let packet = ActionEventPacket(kind: kind, modifiers: modifiers, vkCode: vkCode)
+        sendFrame(packet.encodeFrame())
+    }
+
+    func sendMouseEvent(kind: MouseEventKind, xNorm: Double, yNorm: Double, wheelDelta: Int16 = 0) {
+        let clampedX = UInt16(min(max(xNorm, 0.0), 1.0) * 65535.0)
+        let clampedY = UInt16(min(max(yNorm, 0.0), 1.0) * 65535.0)
+        let packet = MouseEventPacket(
+            kind: kind,
+            xNorm: clampedX,
+            yNorm: clampedY,
+            wheelDelta: wheelDelta
+        )
         sendFrame(packet.encodeFrame())
     }
 

@@ -50,6 +50,11 @@ struct ContentView: View {
                         }
                     }
                 }
+                if session.showTouchPanel {
+                    PinnablePanelContainer(storageKey: "touchControls") {
+                        TouchControlsPanelView(session: session)
+                    }
+                }
                 Spacer()
             }
             .padding(.leading, 12)
@@ -76,13 +81,19 @@ struct ContentView: View {
                     .labelStyle(.iconOnly)
 
                     Button(
-                        session.touchGesturesLocked ? "Unlock Touch Gestures" : "Lock Touch Gestures",
-                        systemImage: session.touchGesturesLocked ? "hand.raised.slash.fill" : "hand.raised"
+                        "Toggle Touch & Mouse Panel",
+                        systemImage: session.touchGesturesLocked
+                            ? "hand.raised.slash.fill"
+                            : (session.touchAsMouseEnabled ? "cursorarrow.click.2" : "hand.point.up.left")
                     ) {
-                        session.touchGesturesLocked.toggle()
+                        session.showTouchPanel.toggle()
                     }
                     .buttonStyle(.bordered)
-                    .tint(session.touchGesturesLocked ? .orange : nil)
+                    .tint(
+                        session.touchGesturesLocked
+                            ? .orange
+                            : (session.touchAsMouseEnabled || session.showTouchPanel ? .accentColor : nil)
+                    )
                     .labelStyle(.iconOnly)
 
                     if session.hasCustomViewport {

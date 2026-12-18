@@ -17,6 +17,7 @@ enum WireMessageType: UInt8, Sendable {
     case requestIdr = 0x12
     case penEvent = 0x20
     case actionEvent = 0x21
+    case mouseEvent = 0x22
 }
 
 struct WireFrameHeader: Sendable {
@@ -126,6 +127,35 @@ struct ActionEventPacket: Sendable {
         payload.appendLE(UInt32(0))
 
         var frame = WireFrameHeader(msgType: .actionEvent, payloadLen: UInt32(payload.count)).encode()
+        frame.append(payload)
+        return frame
+    }
+}
+
+enum MouseEventKind: UInt8, Sendable {
+    case move = 1
+    case leftDown = 2
+    case leftUp = 3
+    case rightClick = 4
+    case wheel = 5
+}
+
+struct MouseEventPacket: Sendable {
+    let kind: MouseEventKind
+    let xNorm: UInt16
+    let yNorm: UInt16
+    let wheelDelta: Int16
+
+    func encodeFrame() -> Data {
+        var payload = Data(capacity: 12)
+        payload.append(kind.rawValue)
+        payload.append(0)
+        payload.appendLE(xNorm)
+        payload.appendLE(yNorm)
+        payload.appendLE(UInt16(bitPattern: wheelDelta))
+        payload.appendLE(UInt32(0))
+
+        var frame = WireFrameHeader(msgType: .mouseEvent, payloadLen: UInt32(payload.count)).encode()
         frame.append(payload)
         return frame
     }

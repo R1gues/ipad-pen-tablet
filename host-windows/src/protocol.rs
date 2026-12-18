@@ -19,6 +19,8 @@ pub const VIDEO_FRAME_HEADER_SIZE: usize = 16;
 pub const PEN_EVENT_SIZE: usize = 24;
 /// Fixed `ActionEvent` payload size in bytes.
 pub const ACTION_EVENT_SIZE: usize = 8;
+/// Fixed `MouseEvent` payload size in bytes.
+pub const MOUSE_EVENT_SIZE: usize = 12;
 /// Maximum allowed wire payload size (8 MiB) to guard against malformed frames.
 pub const MAX_PAYLOAD_LEN: usize = 8 * 1024 * 1024;
 /// Default iPad TCP port tunneled over USB-C `usbmuxd`.
@@ -47,6 +49,10 @@ pub enum ProtocolError {
     #[error("unknown action kind: 0x{0:02X}")]
     UnknownActionKind(u8),
 
+    /// Mouse event kind discriminant is not recognized.
+    #[error("unknown mouse kind: 0x{0:02X}")]
+    UnknownMouseKind(u8),
+
     /// Payload length exceeds [`MAX_PAYLOAD_LEN`].
     #[error("payload length {0} exceeds maximum allowed ({MAX_PAYLOAD_LEN})")]
     PayloadTooLarge(u32),
@@ -68,6 +74,7 @@ pub enum MessageType {
     RequestIdr = 0x12,
     PenEvent = 0x20,
     ActionEvent = 0x21,
+    MouseEvent = 0x22,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -83,6 +90,7 @@ impl TryFrom<u8> for MessageType {
             0x12 => Ok(Self::RequestIdr),
             0x20 => Ok(Self::PenEvent),
             0x21 => Ok(Self::ActionEvent),
+            0x22 => Ok(Self::MouseEvent),
             other => Err(ProtocolError::UnknownMessageType(other)),
         }
     }
@@ -395,6 +403,69 @@ impl ActionEvent {
     }
 }
 
+/// Mouse action discriminant for `MOUSE_EVENT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseKind {
+    Move = 1,
+    LeftDown = 2,
+    LeftUp = 3,
+    RightClick = 4,
+    Wheel = 5,
+}
+
+impl TryFrom<u8> for MouseKind {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Move),
+            2 => Ok(Self::LeftDown),
+            3 => Ok(Self::LeftUp),
+            4 => Ok(Self::RightClick),
+            5 => Ok(Self::Wheel),
+            other => Err(ProtocolError::UnknownMouseKind(other)),
+        }
+    }
+}
+
+/// Touch-as-mouse / scroll payload (`MOUSE_EVENT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub wheel_delta: i16,
+}
+
+impl MouseEvent {
+    #[must_use]
+    pub fn encode(self) -> [u8; MOUSE_EVENT_SIZE] {
+        let mut buf = [0u8; MOUSE_EVENT_SIZE];
+        buf[0] = self.kind as u8;
+        buf[1] = 0;
+        buf[2..4].copy_from_slice(&self.x_norm.to_le_bytes());
+        buf[4..6].copy_from_slice(&self.y_norm.to_le_bytes());
+        buf[6..8].copy_from_slice(&self.wheel_delta.to_le_bytes());
+        buf
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < MOUSE_EVENT_SIZE {
+            return Err(ProtocolError::BufferTooShort {
+                expected: MOUSE_EVENT_SIZE,
+                actual: buf.len(),
+            });
+        }
+        Ok(Self {
+            kind: MouseKind::try_from(buf[0])?,
+            x_norm: u16::from_le_bytes([buf[2], buf[3]]),
+            y_norm: u16::from_le_bytes([buf[4], buf[5]]),
+            wheel_delta: i16::from_le_bytes([buf[6], buf[7]]),
+        })
+    }
+}
+
 /// Writes a framed message (`FrameHeader` + payload) to a stream.
 pub fn write_frame<W: Write>(
     writer: &mut W,
@@ -538,6 +609,19 @@ mod tests {
         };
         let encoded = original.encode();
         let decoded = ActionEvent::decode(&encoded).ok();
+        assert_eq!(decoded, Some(original));
+    }
+
+    #[test]
+    fn mouse_event_should_roundtrip() {
+        let original = MouseEvent {
+            kind: MouseKind::Wheel,
+            x_norm: 32_768,
+            y_norm: 16_384,
+            wheel_delta: -120,
+        };
+        let encoded = original.encode();
+        let decoded = MouseEvent::decode(&encoded).ok();
         assert_eq!(decoded, Some(original));
     }
 

@@ -12,11 +12,11 @@ use tracing::{error, info, warn};
 use crate::capture::dxgi::{CaptureError, CaptureStatus, DxgiCapturer};
 use crate::encode::mf_h264::MfH264Encoder;
 use crate::input::windows_ink::{
-    inject_action, MonitorRect, PencilButtonMapping, WindowsInkInjector,
+    inject_action, inject_mouse, MonitorRect, PencilButtonMapping, WindowsInkInjector,
 };
 use crate::protocol::{
-    read_frame, write_frame, write_video_frame, ActionEvent, FrameHeader, MessageType, PenEvent,
-    StreamConfig, VideoFrameHeader, DEFAULT_USB_PORT,
+    read_frame, write_frame, write_video_frame, ActionEvent, FrameHeader, MessageType, MouseEvent,
+    PenEvent, StreamConfig, VideoFrameHeader, DEFAULT_USB_PORT,
 };
 use crate::transport::crypto::{
     server_handshake, EncryptedFrameReader, EncryptedFrameWriter, SessionKeys,
@@ -528,6 +528,11 @@ fn run_input_receiver(
             MessageType::ActionEvent => {
                 if let Ok(action) = ActionEvent::decode(&payload) {
                     inject_action(action, squeeze_mapping, double_tap_mapping);
+                }
+            }
+            MessageType::MouseEvent => {
+                if let Ok(mouse) = MouseEvent::decode(&payload) {
+                    inject_mouse(mouse, monitor);
                 }
             }
             MessageType::RequestIdr => {

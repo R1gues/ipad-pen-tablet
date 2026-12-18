@@ -10,19 +10,21 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VIRTUAL_KEY,
-    VK_CONTROL, VK_E, VK_MENU, VK_SHIFT, VK_Y, VK_Z,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_E, VK_MENU, VK_SHIFT, VK_Y, VK_Z,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
     POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
+    GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
+    PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::protocol::{ActionEvent, ActionKind, PenEvent};
+use crate::protocol::{ActionEvent, ActionKind, MouseEvent, MouseKind, PenEvent};
 
 /// Monitor bounding rectangle in Windows virtual desktop coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +354,91 @@ fn send_unicode_char(utf16_unit: u16) {
     unsafe {
         let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
     }
+}
+
+/// Injects a direct touch-to-mouse or scroll [`MouseEvent`] mapped onto `monitor`.
+pub fn inject_mouse(event: MouseEvent, monitor: MonitorRect) {
+    let (px, py) = monitor.map_normalized(event.x_norm, event.y_norm);
+    let (abs_x, abs_y) = desktop_pixel_to_virtual_abs(px, py);
+    let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+    let make_mouse = |dx: i32, dy: i32, mouse_data: u32, flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+
+    let mut inputs = Vec::with_capacity(2);
+    match event.kind {
+        MouseKind::Move => {
+            inputs.push(make_mouse(abs_x, abs_y, 0, move_flags));
+        }
+        MouseKind::LeftDown => {
+            inputs.push(make_mouse(
+                abs_x,
+                abs_y,
+                0,
+                move_flags | MOUSEEVENTF_LEFTDOWN,
+            ));
+        }
+        MouseKind::LeftUp => {
+            inputs.push(make_mouse(abs_x, abs_y, 0, move_flags | MOUSEEVENTF_LEFTUP));
+        }
+        MouseKind::RightClick => {
+            inputs.push(make_mouse(
+                abs_x,
+                abs_y,
+                0,
+                move_flags | MOUSEEVENTF_RIGHTDOWN,
+            ));
+            inputs.push(make_mouse(
+                abs_x,
+                abs_y,
+                0,
+                move_flags | MOUSEEVENTF_RIGHTUP,
+            ));
+        }
+        MouseKind::Wheel => {
+            inputs.push(make_mouse(abs_x, abs_y, 0, move_flags));
+            inputs.push(make_mouse(
+                0,
+                0,
+                i32::from(event.wheel_delta) as u32,
+                MOUSEEVENTF_WHEEL,
+            ));
+        }
+    }
+
+    if !inputs.is_empty() {
+        // SAFETY: Standard Win32 SendInput with valid mouse INPUT structs.
+        unsafe {
+            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+fn desktop_pixel_to_virtual_abs(px: i32, py: i32) -> (i32, i32) {
+    // SAFETY: Standard Win32 read-only screen metric queries.
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    };
+    let abs_x = (((i64::from(px - vx) * 65_535) + i64::from(vw / 2)) / i64::from(vw))
+        .clamp(0, 65_535) as i32;
+    let abs_y = (((i64::from(py - vy) * 65_535) + i64::from(vh / 2)) / i64::from(vh))
+        .clamp(0, 65_535) as i32;
+    (abs_x, abs_y)
 }
 
 fn send_right_click() {

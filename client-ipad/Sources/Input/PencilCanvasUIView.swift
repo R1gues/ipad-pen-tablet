@@ -6,21 +6,32 @@ import UIKit
 final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
-    private static let palmRejectionCooldown: CFTimeInterval = 0.35
-    private static let maxFingerTouchRadius: CGFloat = 30.0
+    private static let palmRejectionCooldown: CFTimeInterval = 0.25
+    // Normal angled fingertips/thumbs on iPad Air M3 report 20-50pt; flat palm contacts are 65pt+.
+    private static let maxFingerTouchRadius: CGFloat = 65.0
     private static let rotationSnapThresholdRadians: CGFloat = 4.0 * .pi / 180.0
+    private static let mouseDragThreshold: CGFloat = 10.0
+    private static let mouseLongPressDuration: TimeInterval = 0.45
 
     private let session: TabletSession
     private var renderer: MetalVideoRenderer?
     private var lastPixelBuffer: CVPixelBuffer?
 
     private var isPencilInContact = false
-    private var isPencilHovering = false
     private var lastPencilActivityTime: CFTimeInterval = 0
+    private weak var hoverGesture: UIHoverGestureRecognizer?
 
     private var lastPinchScale: CGFloat = 1.0
     private var rawRotationRadians: CGFloat = 0.0
     private var fingerGestures: [UIGestureRecognizer] = []
+
+    // Direct 1-finger Touch-as-Mouse state
+    private weak var activeMouseTouch: UITouch?
+    private var mouseStartPoint: CGPoint = .zero
+    private var isMouseDragging = false
+    private var mouseRightClickFired = false
+    private var longPressTimer: Timer?
+    private var scrollResidualY: CGFloat = 0.0
 
     init(session: TabletSession) {
         self.session = session
@@ -36,9 +47,11 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         addGestureRecognizer(hover)
+        hoverGesture = hover
 
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        pinch.cancelsTouchesInView = false
         pinch.delegate = self
         addGestureRecognizer(pinch)
 
@@ -46,23 +59,27 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         pan.minimumNumberOfTouches = 2
         pan.maximumNumberOfTouches = 2
         pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        pan.cancelsTouchesInView = false
         pan.delegate = self
         addGestureRecognizer(pan)
 
         let rotation = UIRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
         rotation.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        rotation.cancelsTouchesInView = false
         rotation.delegate = self
         addGestureRecognizer(rotation)
 
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
         twoFingerTap.numberOfTouchesRequired = 2
         twoFingerTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoFingerTap.cancelsTouchesInView = false
         twoFingerTap.delegate = self
         addGestureRecognizer(twoFingerTap)
 
         let threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleRedoTap))
         threeFingerTap.numberOfTouchesRequired = 3
         threeFingerTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        threeFingerTap.cancelsTouchesInView = false
         threeFingerTap.delegate = self
         addGestureRecognizer(threeFingerTap)
 
@@ -104,11 +121,19 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         rerenderLastFrame()
     }
 
+    private var isPencilHovering: Bool {
+        guard let state = hoverGesture?.state else { return false }
+        return state == .began || state == .changed
+    }
+
     private var isPalmRejectionActive: Bool {
         if session.touchGesturesLocked || isPencilInContact || isPencilHovering {
             return true
         }
-        return (CACurrentMediaTime() - lastPencilActivityTime) < Self.palmRejectionCooldown
+        if lastPencilActivityTime > 0 && (CACurrentMediaTime() - lastPencilActivityTime) < Self.palmRejectionCooldown {
+            return true
+        }
+        return false
     }
 
     private func cancelActiveFingerGestures() {
@@ -118,6 +143,18 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
                 gesture.isEnabled = true
             }
         }
+    }
+
+    private func cancelActiveMouseTouch(sendUpIfDragging: Bool) {
+        longPressTimer?.invalidate()
+        longPressTimer = nil
+        if sendUpIfDragging, isMouseDragging, let touch = activeMouseTouch {
+            let (nx, ny) = normalizedVideoPoint(for: touch.location(in: self))
+            session.sendMouseEvent(kind: .leftUp, xNorm: nx, yNorm: ny)
+        }
+        activeMouseTouch = nil
+        isMouseDragging = false
+        mouseRightClickFired = false
     }
 
     private func rerenderLastFrame() {
@@ -170,27 +207,31 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         processPencilTouches(touches, event: event, inContact: true)
+        processMouseTouchesBegan(touches, event: event)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         processPencilTouches(touches, event: event, inContact: true)
+        processMouseTouchesMoved(touches)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         processPencilTouches(touches, event: event, inContact: false)
+        processMouseTouchesEnded(touches, cancelled: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         processPencilTouches(touches, event: event, inContact: false)
+        processMouseTouchesEnded(touches, cancelled: true)
     }
 
     private func processPencilTouches(_ touches: Set<UITouch>, event: UIEvent?, inContact: Bool) {
-        // Strict palm rejection: ignore all non-pencil touches for drawing.
         for touch in touches where touch.type == .pencil {
             isPencilInContact = inContact
             lastPencilActivityTime = CACurrentMediaTime()
             if inContact {
                 cancelActiveFingerGestures()
+                cancelActiveMouseTouch(sendUpIfDragging: true)
             }
 
             let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
@@ -227,6 +268,106 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         }
     }
 
+    // MARK: - Direct Touch-as-Mouse (1-finger tap = click, drag = click-drag, long-press = right-click)
+
+    private func processMouseTouchesBegan(_ touches: Set<UITouch>, event: UIEvent?) {
+        guard session.touchAsMouseEnabled, !isPalmRejectionActive else { return }
+
+        let allDirect = (event?.allTouches ?? touches).filter {
+            $0.type == .direct && $0.phase != .ended && $0.phase != .cancelled
+        }
+
+        // If 2+ fingers are down, cancel 1-finger mouse so 2-finger pan/zoom/rotate/scroll runs cleanly.
+        if allDirect.count > 1 {
+            cancelActiveMouseTouch(sendUpIfDragging: true)
+            return
+        }
+
+        guard activeMouseTouch == nil,
+              let finger = allDirect.first,
+              finger.majorRadius <= Self.maxFingerTouchRadius
+        else {
+            return
+        }
+
+        activeMouseTouch = finger
+        mouseStartPoint = finger.location(in: self)
+        isMouseDragging = false
+        mouseRightClickFired = false
+
+        let (nx, ny) = normalizedVideoPoint(for: mouseStartPoint)
+        session.sendMouseEvent(kind: .move, xNorm: nx, yNorm: ny)
+
+        longPressTimer?.invalidate()
+        longPressTimer = Timer.scheduledTimer(withTimeInterval: Self.mouseLongPressDuration, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.triggerMouseLongPressRightClick()
+            }
+        }
+    }
+
+    private func processMouseTouchesMoved(_ touches: Set<UITouch>) {
+        guard let touch = activeMouseTouch, touches.contains(touch) else { return }
+        guard session.touchAsMouseEnabled, !isPalmRejectionActive else {
+            cancelActiveMouseTouch(sendUpIfDragging: true)
+            return
+        }
+        guard !mouseRightClickFired else { return }
+
+        let loc = touch.location(in: self)
+        if !isMouseDragging {
+            let dist = hypot(loc.x - mouseStartPoint.x, loc.y - mouseStartPoint.y)
+            if dist >= Self.mouseDragThreshold {
+                longPressTimer?.invalidate()
+                longPressTimer = nil
+                isMouseDragging = true
+                let (sx, sy) = normalizedVideoPoint(for: mouseStartPoint)
+                session.sendMouseEvent(kind: .leftDown, xNorm: sx, yNorm: sy)
+                let (nx, ny) = normalizedVideoPoint(for: loc)
+                session.sendMouseEvent(kind: .move, xNorm: nx, yNorm: ny)
+            }
+        } else {
+            let (nx, ny) = normalizedVideoPoint(for: loc)
+            session.sendMouseEvent(kind: .move, xNorm: nx, yNorm: ny)
+        }
+    }
+
+    private func processMouseTouchesEnded(_ touches: Set<UITouch>, cancelled: Bool) {
+        guard let touch = activeMouseTouch, touches.contains(touch) else { return }
+        longPressTimer?.invalidate()
+        longPressTimer = nil
+
+        let loc = touch.location(in: self)
+        let (nx, ny) = normalizedVideoPoint(for: loc)
+
+        if cancelled {
+            if isMouseDragging {
+                session.sendMouseEvent(kind: .leftUp, xNorm: nx, yNorm: ny)
+            }
+        } else if isMouseDragging {
+            session.sendMouseEvent(kind: .leftUp, xNorm: nx, yNorm: ny)
+        } else if !mouseRightClickFired {
+            // Instant 1-finger tap -> Left Click at that exact Windows pixel.
+            session.sendMouseEvent(kind: .leftDown, xNorm: nx, yNorm: ny)
+            session.sendMouseEvent(kind: .leftUp, xNorm: nx, yNorm: ny)
+        }
+
+        activeMouseTouch = nil
+        isMouseDragging = false
+        mouseRightClickFired = false
+    }
+
+    private func triggerMouseLongPressRightClick() {
+        guard let touch = activeMouseTouch, !isMouseDragging, !mouseRightClickFired else { return }
+        mouseRightClickFired = true
+        let (nx, ny) = normalizedVideoPoint(for: touch.location(in: self))
+        session.sendMouseEvent(kind: .rightClick, xNorm: nx, yNorm: ny)
+        let haptic = UIImpactFeedbackGenerator(style: .medium)
+        haptic.impactOccurred()
+    }
+
+    // MARK: - Pencil Hover
+
     @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
         let loc = gesture.location(in: self)
         let (nx, ny) = normalizedVideoPoint(for: loc)
@@ -236,7 +377,6 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
 
         switch gesture.state {
         case .began, .changed:
-            isPencilHovering = true
             lastPencilActivityTime = CACurrentMediaTime()
             session.telemetry.isHovering = true
             session.telemetry.normalizedX = nx
@@ -258,7 +398,6 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
                 )
             }
         case .ended, .cancelled:
-            isPencilHovering = false
             lastPencilActivityTime = CACurrentMediaTime()
             session.telemetry.isHovering = false
             if !isPencilInContact {
@@ -278,8 +417,10 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         }
     }
 
+    // MARK: - 2-Finger Pan, Zoom, Rotate & Scroll
+
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-        guard !isPalmRejectionActive else { return }
+        guard !isPalmRejectionActive, !session.twoFingerScrollEnabled else { return }
         if gesture.state == .began {
             lastPinchScale = session.zoomScale
         } else if gesture.state == .changed {
@@ -291,6 +432,25 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
 
     @objc private func handleTwoFingerPan(_ gesture: UIPanGestureRecognizer) {
         guard !isPalmRejectionActive else { return }
+
+        if session.twoFingerScrollEnabled {
+            if gesture.state == .began {
+                scrollResidualY = 0
+            } else if gesture.state == .changed {
+                let delta = gesture.translation(in: self)
+                gesture.setTranslation(.zero, in: self)
+                scrollResidualY += delta.y * 4.0
+                let wheelStep = Int(scrollResidualY)
+                if abs(wheelStep) >= 15 {
+                    scrollResidualY -= CGFloat(wheelStep)
+                    let clamped = Int16(min(max(wheelStep, -1200), 1200))
+                    let (nx, ny) = normalizedVideoPoint(for: gesture.location(in: self))
+                    session.sendMouseEvent(kind: .wheel, xNorm: nx, yNorm: ny, wheelDelta: clamped)
+                }
+            }
+            return
+        }
+
         let delta = gesture.translation(in: self)
         gesture.setTranslation(.zero, in: self)
         let maxPanX = max(bounds.width * max(session.zoomScale, 1.0) * 0.75, 200)
@@ -303,7 +463,7 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
     }
 
     @objc private func handleRotation(_ gesture: UIRotationGestureRecognizer) {
-        guard !isPalmRejectionActive else { return }
+        guard !isPalmRejectionActive, !session.twoFingerScrollEnabled else { return }
         if gesture.state == .began {
             rawRotationRadians = session.rotationRadians
         } else if gesture.state == .changed {
@@ -346,7 +506,6 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         if touch.type != .direct {
             return false
         }
-        // Reject large palm-sized contact areas.
         if touch.majorRadius > Self.maxFingerTouchRadius {
             return false
         }
