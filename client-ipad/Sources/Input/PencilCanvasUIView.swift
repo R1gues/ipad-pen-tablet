@@ -6,10 +6,21 @@ import UIKit
 final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
+    private static let palmRejectionCooldown: CFTimeInterval = 0.35
+    private static let maxFingerTouchRadius: CGFloat = 30.0
+    private static let rotationSnapThresholdRadians: CGFloat = 4.0 * .pi / 180.0
+
     private let session: TabletSession
     private var renderer: MetalVideoRenderer?
+    private var lastPixelBuffer: CVPixelBuffer?
+
     private var isPencilInContact = false
+    private var isPencilHovering = false
+    private var lastPencilActivityTime: CFTimeInterval = 0
+
     private var lastPinchScale: CGFloat = 1.0
+    private var rawRotationRadians: CGFloat = 0.0
+    private var fingerGestures: [UIGestureRecognizer] = []
 
     init(session: TabletSession) {
         self.session = session
@@ -38,6 +49,11 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         pan.delegate = self
         addGestureRecognizer(pan)
 
+        let rotation = UIRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
+        rotation.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        rotation.delegate = self
+        addGestureRecognizer(rotation)
+
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
         twoFingerTap.numberOfTouchesRequired = 2
         twoFingerTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -50,12 +66,23 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         threeFingerTap.delegate = self
         addGestureRecognizer(threeFingerTap)
 
+        fingerGestures = [pinch, pan, rotation, twoFingerTap, threeFingerTap]
+
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = self
         addInteraction(pencilInteraction)
 
         session.onPixelBuffer = { [weak self] pixelBuffer in
+            self?.lastPixelBuffer = pixelBuffer
             self?.renderFrame(pixelBuffer)
+        }
+        session.onViewportChanged = { [weak self] in
+            self?.rawRotationRadians = self?.session.rotationRadians ?? 0.0
+            self?.rerenderLastFrame()
+        }
+        session.onFlushRenderer = { [weak self] in
+            self?.renderer?.flushTextureCache()
+            self?.rerenderLastFrame()
         }
     }
 
@@ -74,6 +101,29 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
                 height: bounds.height * scale
             )
         }
+        rerenderLastFrame()
+    }
+
+    private var isPalmRejectionActive: Bool {
+        if session.touchGesturesLocked || isPencilInContact || isPencilHovering {
+            return true
+        }
+        return (CACurrentMediaTime() - lastPencilActivityTime) < Self.palmRejectionCooldown
+    }
+
+    private func cancelActiveFingerGestures() {
+        for gesture in fingerGestures {
+            if gesture.state == .began || gesture.state == .changed {
+                gesture.isEnabled = false
+                gesture.isEnabled = true
+            }
+        }
+    }
+
+    private func rerenderLastFrame() {
+        if let buffer = lastPixelBuffer {
+            renderFrame(buffer)
+        }
     }
 
     private func renderFrame(_ pixelBuffer: CVPixelBuffer) {
@@ -81,29 +131,40 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
             pixelBuffer: pixelBuffer,
             viewSize: bounds.size,
             zoomScale: session.zoomScale,
-            panOffset: session.panOffset
+            panOffset: session.panOffset,
+            rotationRadians: session.rotationRadians
         )
     }
 
     private func normalizedVideoPoint(for viewPoint: CGPoint) -> (Double, Double) {
         let videoSize = CGSize(width: session.streamWidth, height: session.streamHeight)
-        let rect = MetalVideoRenderer.computeVideoRect(
-            videoSize: videoSize,
-            in: bounds,
-            zoomScale: session.zoomScale,
-            panOffset: session.panOffset
-        )
-        let nx = min(max((viewPoint.x - rect.minX) / max(rect.width, 1), 0), 1)
-        let ny = min(max((viewPoint.y - rect.minY) / max(rect.height, 1), 0), 1)
+        let baseSize = MetalVideoRenderer.computeBaseVideoSize(videoSize: videoSize, in: bounds.size)
+        let zoomedW = max(baseSize.width * session.zoomScale, 1.0)
+        let zoomedH = max(baseSize.height * session.zoomScale, 1.0)
+
+        let centerX = bounds.width * 0.5 + session.panOffset.x
+        let centerY = bounds.height * 0.5 + session.panOffset.y
+        let dx = viewPoint.x - centerX
+        let dy = viewPoint.y - centerY
+
+        // Inverse rotation by -rotationRadians to map rotated iPad view back into Windows monitor space.
+        let cosA = cos(session.rotationRadians)
+        let sinA = sin(session.rotationRadians)
+        let localX = dx * cosA + dy * sinA
+        let localY = -dx * sinA + dy * cosA
+
+        let nx = min(max(localX / zoomedW + 0.5, 0.0), 1.0)
+        let ny = min(max(localY / zoomedH + 0.5, 0.0), 1.0)
         return (Double(nx), Double(ny))
     }
 
     private func computeTiltXY(altitude: CGFloat, azimuth: CGFloat) -> (Double, Double) {
-        // Convert spherical (altitude, azimuth) into Windows Ink tiltX / tiltY degrees (-90..90).
+        // Rotate azimuth by -rotationRadians so brush tilt stays aligned with the rotated canvas.
+        let adjustedAzimuth = azimuth - session.rotationRadians
         let tiltFromVertical = (CGFloat.pi / 2.0) - altitude
         let tiltDeg = Double(tiltFromVertical * 180.0 / .pi)
-        let tiltX = tiltDeg * cos(Double(azimuth))
-        let tiltY = tiltDeg * sin(Double(azimuth))
+        let tiltX = tiltDeg * cos(Double(adjustedAzimuth))
+        let tiltY = tiltDeg * sin(Double(adjustedAzimuth))
         return (tiltX, tiltY)
     }
 
@@ -127,6 +188,11 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
         // Strict palm rejection: ignore all non-pencil touches for drawing.
         for touch in touches where touch.type == .pencil {
             isPencilInContact = inContact
+            lastPencilActivityTime = CACurrentMediaTime()
+            if inContact {
+                cancelActiveFingerGestures()
+            }
+
             let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
             for sample in coalesced {
                 let loc = sample.preciseLocation(in: self)
@@ -170,6 +236,8 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
 
         switch gesture.state {
         case .began, .changed:
+            isPencilHovering = true
+            lastPencilActivityTime = CACurrentMediaTime()
             session.telemetry.isHovering = true
             session.telemetry.normalizedX = nx
             session.telemetry.normalizedY = ny
@@ -190,6 +258,8 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
                 )
             }
         case .ended, .cancelled:
+            isPencilHovering = false
+            lastPencilActivityTime = CACurrentMediaTime()
             session.telemetry.isHovering = false
             if !isPencilInContact {
                 session.sendPenEvent(
@@ -209,38 +279,78 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-        guard !isPencilInContact else { return }
+        guard !isPalmRejectionActive else { return }
         if gesture.state == .began {
             lastPinchScale = session.zoomScale
         } else if gesture.state == .changed {
-            let next = min(max(lastPinchScale * gesture.scale, 1.0), 4.0)
+            let next = min(max(lastPinchScale * gesture.scale, 0.5), 5.0)
             session.zoomScale = next
-            if next <= 1.01 {
-                session.panOffset = .zero
-            }
+            rerenderLastFrame()
         }
     }
 
     @objc private func handleTwoFingerPan(_ gesture: UIPanGestureRecognizer) {
-        guard !isPencilInContact, session.zoomScale > 1.01 else { return }
+        guard !isPalmRejectionActive else { return }
         let delta = gesture.translation(in: self)
         gesture.setTranslation(.zero, in: self)
+        let maxPanX = max(bounds.width * max(session.zoomScale, 1.0) * 0.75, 200)
+        let maxPanY = max(bounds.height * max(session.zoomScale, 1.0) * 0.75, 200)
         session.panOffset = CGPoint(
-            x: session.panOffset.x + delta.x,
-            y: session.panOffset.y + delta.y
+            x: min(max(session.panOffset.x + delta.x, -maxPanX), maxPanX),
+            y: min(max(session.panOffset.y + delta.y, -maxPanY), maxPanY)
         )
+        rerenderLastFrame()
+    }
+
+    @objc private func handleRotation(_ gesture: UIRotationGestureRecognizer) {
+        guard !isPalmRejectionActive else { return }
+        if gesture.state == .began {
+            rawRotationRadians = session.rotationRadians
+        } else if gesture.state == .changed {
+            rawRotationRadians += gesture.rotation
+            gesture.rotation = 0
+
+            // Normalize to [-pi, pi] and apply gentle magnetic snap near 0°.
+            var normalized = rawRotationRadians.truncatingRemainder(dividingBy: 2.0 * .pi)
+            if normalized > .pi { normalized -= 2.0 * .pi }
+            if normalized < -.pi { normalized += 2.0 * .pi }
+
+            if abs(normalized) < Self.rotationSnapThresholdRadians {
+                session.rotationRadians = 0.0
+            } else {
+                session.rotationRadians = normalized
+            }
+            rerenderLastFrame()
+        }
     }
 
     @objc private func handleUndoTap() {
-        guard !isPencilInContact else { return }
+        guard !isPalmRejectionActive else { return }
         session.telemetry.lastAction = "2-Finger Undo"
         session.sendAction(.undo)
     }
 
     @objc private func handleRedoTap() {
-        guard !isPencilInContact else { return }
+        guard !isPalmRejectionActive else { return }
         session.telemetry.lastAction = "3-Finger Redo"
         session.sendAction(.redo)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer is UIHoverGestureRecognizer {
+            return true
+        }
+        if isPalmRejectionActive {
+            return false
+        }
+        if touch.type != .direct {
+            return false
+        }
+        // Reject large palm-sized contact areas.
+        if touch.majorRadius > Self.maxFingerTouchRadius {
+            return false
+        }
+        return true
     }
 
     func gestureRecognizer(
@@ -251,7 +361,10 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        !isPencilInContact
+        if gestureRecognizer is UIHoverGestureRecognizer {
+            return true
+        }
+        return !isPalmRejectionActive
     }
 
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {

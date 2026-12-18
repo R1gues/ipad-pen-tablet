@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var session = TabletSession()
     @State private var showPressureSheet = false
     @State private var showShortcutEditor = false
@@ -11,6 +12,25 @@ struct ContentView: View {
         ZStack {
             PencilCanvasRepresentable(session: session)
                 .ignoresSafeArea()
+
+            KeyboardInputProxy(
+                isPresented: Binding(
+                    get: { session.isKeyboardPresented },
+                    set: { session.isKeyboardPresented = $0 }
+                ),
+                onInsertText: { text in
+                    session.sendTypedText(text)
+                },
+                onDeleteBackward: {
+                    session.sendBackspace()
+                },
+                onSpecialKey: { vkCode in
+                    session.sendAction(.keyTap, vkCode: vkCode)
+                }
+            )
+            .frame(width: 1, height: 1)
+            .opacity(0.01)
+            .allowsHitTesting(false)
 
             if !session.isConnected {
                 connectionOverlay
@@ -42,7 +62,7 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                     .labelStyle(.iconOnly)
 
-                    Button("Toggle Custom Shortcuts", systemImage: "keyboard") {
+                    Button("Toggle Custom Shortcuts", systemImage: "square.grid.2x2") {
                         session.showCustomShortcuts.toggle()
                     }
                     .buttonStyle(.bordered)
@@ -55,17 +75,45 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                     .labelStyle(.iconOnly)
 
+                    Button(
+                        session.touchGesturesLocked ? "Unlock Touch Gestures" : "Lock Touch Gestures",
+                        systemImage: session.touchGesturesLocked ? "hand.raised.slash.fill" : "hand.raised"
+                    ) {
+                        session.touchGesturesLocked.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(session.touchGesturesLocked ? .orange : nil)
+                    .labelStyle(.iconOnly)
+
+                    if session.hasCustomViewport {
+                        Button("Reset View", systemImage: "arrow.counterclockwise") {
+                            session.resetViewport()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .labelStyle(.iconOnly)
+                    }
+
+                    if session.isKeyboardPresented {
+                        Button("Close Keyboard", systemImage: "keyboard.chevron.compact.down") {
+                            session.isKeyboardPresented = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                    } else {
+                        Button("Open Keyboard", systemImage: "keyboard") {
+                            session.isKeyboardPresented = true
+                        }
+                        .buttonStyle(.bordered)
+                        .labelStyle(.iconOnly)
+                    }
+
                     if session.showHud {
                         HStack(spacing: 8) {
                             Circle()
                                 .fill(session.isConnected ? Color.green : Color.orange)
                                 .frame(width: 8, height: 8)
-                            Text(
-                                session.isConnected
-                                    ? "\(session.connectionMode == .usb ? "USB" : "Wi-Fi") • \(session.streamWidth)×\(session.streamHeight) • \(Int(session.zoomScale * 100))%"
-                                    : (session.connectionMode == .usb ? "USB-C Ready" : "Wi-Fi Ready")
-                            )
-                            .font(.caption.monospaced())
+                            Text(hudStatusSummary)
+                                .font(.caption.monospaced())
                             Text(String(format: "P:%.0f", session.telemetry.pressure * 1024))
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
@@ -98,6 +146,7 @@ struct ContentView: View {
                 Spacer()
             }
         }
+        .ignoresSafeArea(.keyboard)
         .statusBarHidden(true)
         .sheet(isPresented: $showPressureSheet) {
             PressureCurveSheetView(session: session)
@@ -122,12 +171,31 @@ struct ContentView: View {
                     ?? "Enter the 6-digit PIN displayed in the Windows Host app. You only need to do this once."
             )
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            session.handleScenePhase(
+                isBackground: newPhase == .background,
+                isActive: newPhase == .active
+            )
+        }
         .onAppear {
             session.start()
         }
         .onDisappear {
             session.stop()
         }
+    }
+
+    private var hudStatusSummary: String {
+        guard session.isConnected else {
+            return session.connectionMode == .usb ? "USB-C Ready" : "Wi-Fi Ready"
+        }
+        let mode = session.connectionMode == .usb ? "USB" : "Wi-Fi"
+        let zoom = Int((session.zoomScale * 100).rounded())
+        let rot = session.rotationDegrees
+        if rot != 0 {
+            return "\(mode) • \(session.streamWidth)×\(session.streamHeight) • \(zoom)% • \(rot)°"
+        }
+        return "\(mode) • \(session.streamWidth)×\(session.streamHeight) • \(zoom)%"
     }
 
     private var connectionOverlay: some View {

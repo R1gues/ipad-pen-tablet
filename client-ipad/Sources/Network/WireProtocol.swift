@@ -106,6 +106,7 @@ enum ActionKind: UInt8, Sendable {
     case rightClick = 6
     case undo = 7
     case redo = 8
+    case unicodeChar = 9
 }
 
 struct ActionEventPacket: Sendable {

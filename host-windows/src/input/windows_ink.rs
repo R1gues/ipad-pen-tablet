@@ -10,8 +10,8 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_E, VK_MENU,
-    VK_SHIFT, VK_Y, VK_Z,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VIRTUAL_KEY,
+    VK_CONTROL, VK_E, VK_MENU, VK_SHIFT, VK_Y, VK_Z,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
@@ -221,6 +221,7 @@ pub fn inject_action(
         ActionKind::RightClick => send_right_click(),
         ActionKind::Undo => send_combo(ActionEvent::MOD_CTRL, VK_Z),
         ActionKind::Redo => send_combo(ActionEvent::MOD_CTRL, VK_Y),
+        ActionKind::UnicodeChar => send_unicode_char(event.vk_code),
     }
 }
 
@@ -316,6 +317,40 @@ fn send_combo(modifiers: u8, vk: VIRTUAL_KEY) {
     // SAFETY: Standard Win32 SendInput with valid INPUT struct slice.
     unsafe {
         let _ = SendInput(&seq, size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_unicode_char(utf16_unit: u16) {
+    if utf16_unit == 0 {
+        return;
+    }
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: utf16_unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: utf16_unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    // SAFETY: Standard Win32 SendInput with valid keyboard INPUT structs.
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
     }
 }
 

@@ -1,6 +1,7 @@
 import CoreVideo
 import Foundation
 import Observation
+import UIKit
 
 enum ConnectionMode: String, CaseIterable, Sendable {
     case usb
@@ -23,13 +24,20 @@ private struct SendablePixelBuffer: @unchecked Sendable {
 @Observable
 final class TabletSession {
     var connectionMode: ConnectionMode = .usb
-    var isConnected = false
+    var isConnected = false {
+        didSet {
+            UIApplication.shared.isIdleTimerDisabled = isConnected
+        }
+    }
     var statusText = "Starting USB-C listener..."
     var streamWidth: Int = 1920
     var streamHeight: Int = 1080
     var streamFps: Int = 60
     var zoomScale: CGFloat = 1.0
     var panOffset: CGPoint = .zero
+    var rotationRadians: CGFloat = 0.0
+    var touchGesturesLocked = false
+    var isKeyboardPresented = false
     var showSidebar = true
     var showCustomShortcuts = false
     var showHud = true
@@ -42,6 +50,7 @@ final class TabletSession {
     var pinPromptError: String?
     private var pendingWiFiHost: DiscoveredWiFiHost?
     private var pendingManualConnect = false
+    private var wasInBackground = false
 
     let telemetry = PencilTelemetry()
     let usbServer = USBServer()
@@ -51,6 +60,21 @@ final class TabletSession {
     private let startTime = DispatchTime.now()
 
     var onPixelBuffer: ((CVPixelBuffer) -> Void)?
+    var onViewportChanged: (() -> Void)?
+    var onFlushRenderer: (() -> Void)?
+
+    var hasCustomViewport: Bool {
+        abs(zoomScale - 1.0) > 0.01
+            || abs(panOffset.x) > 1.0
+            || abs(panOffset.y) > 1.0
+            || abs(rotationRadians) > 0.005
+    }
+
+    var rotationDegrees: Int {
+        let deg = Int((rotationRadians * 180.0 / .pi).rounded())
+        let norm = ((deg % 360) + 360) % 360
+        return norm > 180 ? norm - 360 : norm
+    }
 
     func start() {
         let newDecoder = H264Decoder { [weak self] pixelBuffer in
@@ -59,17 +83,27 @@ final class TabletSession {
                 self?.onPixelBuffer?(box.buffer)
             }
         }
+        newDecoder.onNeedsKeyframe = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.requestKeyframe()
+            }
+        }
         decoder = newDecoder
 
         usbServer.onConnectionStateChanged = { [weak self] connected, text in
             Task { @MainActor [weak self] in
                 guard let self, self.connectionMode == .usb else { return }
+                if connected {
+                    self.decoder?.reset()
+                    self.onFlushRenderer?()
+                }
                 self.isConnected = connected
                 self.statusText = text
             }
         }
         usbServer.onStreamConfig = { [weak self] config in
             Task { @MainActor [weak self] in
+                self?.decoder?.reset()
                 self?.streamWidth = Int(config.width)
                 self?.streamHeight = Int(config.height)
                 self?.streamFps = Int(config.fps)
@@ -87,6 +121,10 @@ final class TabletSession {
         wifiClient.onConnectionStateChanged = { [weak self] connected, text in
             Task { @MainActor [weak self] in
                 guard let self, self.connectionMode == .wifi else { return }
+                if connected {
+                    self.decoder?.reset()
+                    self.onFlushRenderer?()
+                }
                 self.isConnected = connected
                 self.statusText = text
             }
@@ -100,6 +138,7 @@ final class TabletSession {
         }
         wifiClient.onStreamConfig = { [weak self] config in
             Task { @MainActor [weak self] in
+                self?.decoder?.reset()
                 self?.streamWidth = Int(config.width)
                 self?.streamHeight = Int(config.height)
                 self?.streamFps = Int(config.fps)
@@ -113,16 +152,62 @@ final class TabletSession {
     }
 
     func stop() {
+        UIApplication.shared.isIdleTimerDisabled = false
         usbServer.stop()
         wifiClient.disconnect()
         wifiClient.stopBrowsing()
+        decoder?.reset()
         decoder = nil
+    }
+
+    /// Handles iPadOS app background / lock-screen / foreground resume transitions.
+    func handleScenePhase(isBackground: Bool, isActive: Bool) {
+        if isBackground {
+            wasInBackground = true
+            isKeyboardPresented = false
+            decoder?.reset()
+            return
+        }
+
+        if isActive && wasInBackground {
+            wasInBackground = false
+            decoder?.reset()
+            onFlushRenderer?()
+
+            switch connectionMode {
+            case .usb:
+                if isConnected {
+                    requestKeyframe()
+                } else {
+                    usbServer.restart()
+                }
+            case .wifi:
+                wifiClient.stopBrowsing()
+                wifiClient.startBrowsing()
+                if isConnected {
+                    requestKeyframe()
+                } else if let host = pendingWiFiHost, wifiClient.hasSavedToken(for: host.id) {
+                    wifiClient.connect(to: host, pin: nil)
+                } else if pendingManualConnect {
+                    let trimmed = manualWiFiIP.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hostKey = "manual:\(trimmed):\(WiFiClient.defaultPort)"
+                    if !trimmed.isEmpty, wifiClient.hasSavedToken(for: hostKey) {
+                        wifiClient.connectManual(ipAddress: trimmed, pin: nil)
+                    }
+                }
+            }
+        }
+    }
+
+    func requestKeyframe() {
+        sendFrame(WirePacketBuilder.requestIdrFrame())
     }
 
     func setConnectionMode(_ mode: ConnectionMode) {
         guard mode != connectionMode else { return }
         connectionMode = mode
         isConnected = false
+        decoder?.reset()
         applyConnectionMode(mode)
     }
 
@@ -144,6 +229,7 @@ final class TabletSession {
         pendingWiFiHost = host
         pendingManualConnect = false
         pinPromptError = nil
+        decoder?.reset()
         wifiClient.connect(to: host, pin: pin)
     }
 
@@ -154,6 +240,7 @@ final class TabletSession {
         pendingWiFiHost = nil
         pendingManualConnect = true
         pinPromptError = nil
+        decoder?.reset()
         wifiClient.connectManual(ipAddress: trimmed, pin: pin)
     }
 
@@ -167,6 +254,8 @@ final class TabletSession {
     }
 
     func disconnectWiFi() {
+        pendingWiFiHost = nil
+        pendingManualConnect = false
         wifiClient.disconnect()
         isConnected = false
         statusText = "Disconnected — select a Windows Host on Wi-Fi"
@@ -215,6 +304,24 @@ final class TabletSession {
         sendFrame(packet.encodeFrame())
     }
 
+    func sendTypedText(_ text: String) {
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" {
+                sendAction(.keyTap, vkCode: 0x0D) // VK_RETURN
+            } else if scalar == "\t" {
+                sendAction(.keyTap, vkCode: 0x09) // VK_TAB
+            } else {
+                for unit in String(scalar).utf16 {
+                    sendAction(.unicodeChar, vkCode: unit)
+                }
+            }
+        }
+    }
+
+    func sendBackspace() {
+        sendAction(.keyTap, vkCode: 0x08) // VK_BACK
+    }
+
     private func sendFrame(_ data: Data) {
         switch connectionMode {
         case .usb:
@@ -227,6 +334,8 @@ final class TabletSession {
     func resetViewport() {
         zoomScale = 1.0
         panOffset = .zero
+        rotationRadians = 0.0
+        onViewportChanged?()
     }
 
     func updatePressureCurve(_ curve: PressureCurve) {

@@ -336,6 +336,7 @@ pub enum ActionKind {
     RightClick = 6,
     Undo = 7,
     Redo = 8,
+    UnicodeChar = 9,
 }
 
 impl TryFrom<u8> for ActionKind {
@@ -351,6 +352,7 @@ impl TryFrom<u8> for ActionKind {
             6 => Ok(Self::RightClick),
             7 => Ok(Self::Undo),
             8 => Ok(Self::Redo),
+            9 => Ok(Self::UnicodeChar),
             other => Err(ProtocolError::UnknownActionKind(other)),
         }
     }
@@ -521,6 +523,18 @@ mod tests {
             kind: ActionKind::KeyDown,
             modifiers: ActionEvent::MOD_CTRL | ActionEvent::MOD_SHIFT,
             vk_code: 0x5A,
+        };
+        let encoded = original.encode();
+        let decoded = ActionEvent::decode(&encoded).ok();
+        assert_eq!(decoded, Some(original));
+    }
+
+    #[test]
+    fn unicode_char_action_should_roundtrip() {
+        let original = ActionEvent {
+            kind: ActionKind::UnicodeChar,
+            modifiers: 0,
+            vk_code: 'ç' as u16,
         };
         let encoded = original.encode();
         let decoded = ActionEvent::decode(&encoded).ok();

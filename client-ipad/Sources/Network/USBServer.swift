@@ -25,6 +25,16 @@ final class USBServer: @unchecked Sendable {
         }
     }
 
+    func restart() {
+        queue.async { [weak self] in
+            self?.activeConnection?.cancel()
+            self?.activeConnection = nil
+            self?.listener?.cancel()
+            self?.listener = nil
+            self?.startOnQueue()
+        }
+    }
+
     func send(_ frameData: Data) {
         queue.async { [weak self] in
             guard let conn = self?.activeConnection else { return }

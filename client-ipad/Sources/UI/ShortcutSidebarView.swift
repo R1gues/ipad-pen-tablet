@@ -45,8 +45,8 @@ struct ShortcutSidebarView: View {
             .buttonStyle(.bordered)
             .labelStyle(.iconOnly)
 
-            if session.zoomScale > 1.01 {
-                Button("Reset Zoom", systemImage: "arrow.up.left.and.arrow.down.right") {
+            if session.hasCustomViewport {
+                Button("Reset View", systemImage: "arrow.up.left.and.arrow.down.right") {
                     session.resetViewport()
                 }
                 .buttonStyle(.borderedProminent)

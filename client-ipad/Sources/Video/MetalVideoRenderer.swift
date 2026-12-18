@@ -20,19 +20,22 @@ final class MetalVideoRenderer: @unchecked Sendable {
     };
 
     struct ViewportUniforms {
-        float2 scale;
-        float2 offset;
+        float2 halfSize;
+        float2 center;
+        float2 viewSize;
+        float2 cosSin;
     };
 
     vertex VertexOut videoVertex(
         uint vid [[vertex_id]],
         constant ViewportUniforms &u [[buffer(0)]]
     ) {
-        const float2 pos[4] = {
-            float2(-1.0, -1.0),
-            float2( 1.0, -1.0),
+        // Signs in UIKit Y-down space: (-1,-1)=top-left, (1,-1)=top-right, (-1,1)=bottom-left, (1,1)=bottom-right
+        const float2 corner[4] = {
             float2(-1.0,  1.0),
-            float2( 1.0,  1.0)
+            float2( 1.0,  1.0),
+            float2(-1.0, -1.0),
+            float2( 1.0, -1.0)
         };
         const float2 uv[4] = {
             float2(0.0, 1.0),
@@ -40,8 +43,20 @@ final class MetalVideoRenderer: @unchecked Sendable {
             float2(0.0, 0.0),
             float2(1.0, 0.0)
         };
+
+        float2 local = corner[vid] * u.halfSize;
+        float c = u.cosSin.x;
+        float s = u.cosSin.y;
+        float2 rotated = float2(
+            local.x * c - local.y * s,
+            local.x * s + local.y * c
+        );
+        float2 viewPt = u.center + rotated;
+        float ndcX = (viewPt.x / u.viewSize.x) * 2.0 - 1.0;
+        float ndcY = 1.0 - (viewPt.y / u.viewSize.y) * 2.0;
+
         VertexOut out;
-        out.position = float4(pos[vid] * u.scale + u.offset, 0.0, 1.0);
+        out.position = float4(ndcX, ndcY, 0.0, 1.0);
         out.texCoord = uv[vid];
         return out;
     }
@@ -63,8 +78,10 @@ final class MetalVideoRenderer: @unchecked Sendable {
     """
 
     private struct ViewportUniforms {
-        var scale: SIMD2<Float>
-        var offset: SIMD2<Float>
+        var halfSize: SIMD2<Float>
+        var center: SIMD2<Float>
+        var viewSize: SIMD2<Float>
+        var cosSin: SIMD2<Float>
     }
 
     init?(layer: CAMetalLayer) {
@@ -103,11 +120,18 @@ final class MetalVideoRenderer: @unchecked Sendable {
         self.textureCache = cache
     }
 
+    func flushTextureCache() {
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+    }
+
     func render(
         pixelBuffer: CVPixelBuffer,
         viewSize: CGSize,
         zoomScale: CGFloat,
-        panOffset: CGPoint
+        panOffset: CGPoint,
+        rotationRadians: CGFloat
     ) {
         guard let layer = metalLayer,
               let cache = textureCache,
@@ -155,20 +179,22 @@ final class MetalVideoRenderer: @unchecked Sendable {
             return
         }
 
-        let videoRect = Self.computeVideoRect(
+        let baseSize = Self.computeBaseVideoSize(
             videoSize: CGSize(width: width, height: height),
-            in: CGRect(origin: .zero, size: viewSize),
-            zoomScale: zoomScale,
-            panOffset: panOffset
+            in: viewSize
         )
+        let halfW = Float(baseSize.width * zoomScale * 0.5)
+        let halfH = Float(baseSize.height * zoomScale * 0.5)
+        let centerX = Float(viewSize.width * 0.5 + panOffset.x)
+        let centerY = Float(viewSize.height * 0.5 + panOffset.y)
+        let cosAngle = Float(cos(rotationRadians))
+        let sinAngle = Float(sin(rotationRadians))
 
-        let scaleX = Float(videoRect.width / viewSize.width)
-        let scaleY = Float(videoRect.height / viewSize.height)
-        let offsetX = Float(((videoRect.midX / viewSize.width) * 2.0) - 1.0)
-        let offsetY = Float(1.0 - ((videoRect.midY / viewSize.height) * 2.0))
         var uniforms = ViewportUniforms(
-            scale: SIMD2<Float>(scaleX, scaleY),
-            offset: SIMD2<Float>(offsetX, offsetY)
+            halfSize: SIMD2<Float>(halfW, halfH),
+            center: SIMD2<Float>(centerX, centerY),
+            viewSize: SIMD2<Float>(Float(viewSize.width), Float(viewSize.height)),
+            cosSin: SIMD2<Float>(cosAngle, sinAngle)
         )
 
         let pass = MTLRenderPassDescriptor()
@@ -194,30 +220,17 @@ final class MetalVideoRenderer: @unchecked Sendable {
         cmdBuf.commit()
     }
 
-    static func computeVideoRect(
-        videoSize: CGSize,
-        in bounds: CGRect,
-        zoomScale: CGFloat,
-        panOffset: CGPoint
-    ) -> CGRect {
-        guard videoSize.width > 0, videoSize.height > 0, bounds.width > 0, bounds.height > 0 else {
-            return bounds
+    static func computeBaseVideoSize(videoSize: CGSize, in viewSize: CGSize) -> CGSize {
+        guard videoSize.width > 0, videoSize.height > 0, viewSize.width > 0, viewSize.height > 0 else {
+            return viewSize
         }
         let videoAspect = videoSize.width / videoSize.height
-        let viewAspect = bounds.width / bounds.height
+        let viewAspect = viewSize.width / viewSize.height
 
-        var baseW = bounds.width
-        var baseH = bounds.height
         if videoAspect > viewAspect {
-            baseH = bounds.width / videoAspect
+            return CGSize(width: viewSize.width, height: viewSize.width / videoAspect)
         } else {
-            baseW = bounds.height * videoAspect
+            return CGSize(width: viewSize.height * videoAspect, height: viewSize.height)
         }
-
-        let w = baseW * zoomScale
-        let h = baseH * zoomScale
-        let x = (bounds.width - w) * 0.5 + panOffset.x
-        let y = (bounds.height - h) * 0.5 + panOffset.y
-        return CGRect(x: x, y: y, width: w, height: h)
     }
 }

@@ -3,24 +3,51 @@ import Foundation
 import VideoToolbox
 
 final class H264Decoder: @unchecked Sendable {
+    private let lock = NSLock()
     private var formatDescription: CMVideoFormatDescription?
     private var session: VTDecompressionSession?
     private var sps: Data?
     private var pps: Data?
+    private var needsKeyframe = true
+    private var lastIdrRequestTime: CFAbsoluteTime = 0
+
     private let onDecodedFrame: @Sendable (CVPixelBuffer) -> Void
+    var onNeedsKeyframe: (@Sendable () -> Void)?
 
     init(onDecodedFrame: @escaping @Sendable (CVPixelBuffer) -> Void) {
         self.onDecodedFrame = onDecodedFrame
     }
 
     deinit {
-        invalidateSession()
+        lock.lock()
+        invalidateSessionLocked()
+        lock.unlock()
+    }
+
+    /// Invalidates the hardware VideoToolbox session (e.g. after iPad wake-from-sleep or reconnect)
+    /// so the next incoming keyframe rebuilds a fresh session cleanly.
+    func reset() {
+        lock.lock()
+        invalidateSessionLocked()
+        needsKeyframe = true
+        lock.unlock()
     }
 
     func decodeAnnexB(_ annexB: Data) {
+        var shouldRequestIdr = false
+
+        lock.lock()
+        defer {
+            lock.unlock()
+            if shouldRequestIdr {
+                onNeedsKeyframe?()
+            }
+        }
+
         let nalus = splitAnnexBNALUs(annexB)
         var sliceNalus: [Data] = []
         var paramsUpdated = false
+        var hasKeyframe = false
 
         for nalu in nalus {
             guard let firstByte = nalu.first else { continue }
@@ -36,7 +63,10 @@ final class H264Decoder: @unchecked Sendable {
                     pps = nalu
                     paramsUpdated = true
                 }
-            case 1, 5:
+            case 5:
+                hasKeyframe = true
+                sliceNalus.append(nalu)
+            case 1:
                 sliceNalus.append(nalu)
             default:
                 break
@@ -44,10 +74,43 @@ final class H264Decoder: @unchecked Sendable {
         }
 
         if paramsUpdated || session == nil {
-            recreateSessionIfReady()
+            recreateSessionIfReadyLocked()
         }
 
-        guard !sliceNalus.isEmpty, let session, let formatDescription else { return }
+        if needsKeyframe {
+            if hasKeyframe {
+                needsKeyframe = false
+            } else {
+                shouldRequestIdr = shouldThrottleIdrRequestLocked()
+                return
+            }
+        }
+
+        guard !sliceNalus.isEmpty, session != nil, formatDescription != nil else {
+            shouldRequestIdr = shouldThrottleIdrRequestLocked()
+            return
+        }
+
+        let status = submitSlicesLocked(sliceNalus)
+        if status != noErr {
+            // iOS invalidates VTDecompressionSession when backgrounding or locking the screen
+            // (kVTInvalidSessionErr = -12903 / kVTVideoDecoderMalfunctionErr = -12911).
+            invalidateSessionLocked()
+            needsKeyframe = true
+
+            if hasKeyframe {
+                recreateSessionIfReadyLocked()
+                if session != nil, submitSlicesLocked(sliceNalus) == noErr {
+                    needsKeyframe = false
+                    return
+                }
+            }
+            shouldRequestIdr = shouldThrottleIdrRequestLocked()
+        }
+    }
+
+    private func submitSlicesLocked(_ sliceNalus: [Data]) -> OSStatus {
+        guard let session, let formatDescription else { return -1 }
 
         var avccData = Data()
         for nalu in sliceNalus {
@@ -69,7 +132,7 @@ final class H264Decoder: @unchecked Sendable {
             flags: 0,
             blockBufferOut: &blockBuffer
         )
-        guard status == kCMBlockBufferNoErr, let blockBuffer else { return }
+        guard status == kCMBlockBufferNoErr, let blockBuffer else { return status }
 
         avccData.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
@@ -94,26 +157,50 @@ final class H264Decoder: @unchecked Sendable {
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuffer
         )
-        guard sampleStatus == noErr, let sampleBuffer else { return }
+        guard sampleStatus == noErr, let sampleBuffer else { return sampleStatus }
 
         let decodeFlags: VTDecodeFrameFlags = []
         var infoFlags = VTDecodeInfoFlags()
         let callback = onDecodedFrame
-        VTDecompressionSessionDecodeFrame(
+        return VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: decodeFlags,
             infoFlagsOut: &infoFlags
-        ) { status, _, imageBuffer, _, _ in
-            if status == noErr, let pixelBuffer = imageBuffer {
+        ) { [weak self] decodeStatus, _, imageBuffer, _, _ in
+            if decodeStatus == noErr, let pixelBuffer = imageBuffer {
                 callback(pixelBuffer)
+            } else if decodeStatus != noErr {
+                self?.handleAsyncDecodeFailure()
             }
         }
     }
 
-    private func recreateSessionIfReady() {
+    private func handleAsyncDecodeFailure() {
+        var shouldRequestIdr = false
+        lock.lock()
+        invalidateSessionLocked()
+        needsKeyframe = true
+        shouldRequestIdr = shouldThrottleIdrRequestLocked()
+        lock.unlock()
+
+        if shouldRequestIdr {
+            onNeedsKeyframe?()
+        }
+    }
+
+    private func shouldThrottleIdrRequestLocked() -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastIdrRequestTime >= 0.4 {
+            lastIdrRequestTime = now
+            return true
+        }
+        return false
+    }
+
+    private func recreateSessionIfReadyLocked() {
         guard let sps, let pps else { return }
-        invalidateSession()
+        invalidateSessionLocked()
 
         var desc: CMVideoFormatDescription?
         let status: OSStatus = sps.withUnsafeBytes { spsPtr in
@@ -158,7 +245,7 @@ final class H264Decoder: @unchecked Sendable {
         session = newSession
     }
 
-    private func invalidateSession() {
+    private func invalidateSessionLocked() {
         if let session {
             VTDecompressionSessionInvalidate(session)
         }
