@@ -9,6 +9,13 @@ struct TouchControlsPanelView: View {
                 .font(.caption.bold())
                 .foregroundStyle(.secondary)
 
+            Toggle(isOn: $session.canvasGesturesEnabled) {
+                Label("Canvas Gestures", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
+                    .font(.caption.weight(.semibold))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
             Toggle(isOn: $session.touchAsMouseEnabled) {
                 Label("Touch as Mouse", systemImage: "cursorarrow.click")
                     .font(.caption.weight(.semibold))

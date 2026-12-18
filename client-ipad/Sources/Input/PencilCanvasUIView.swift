@@ -420,7 +420,7 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
     // MARK: - 2-Finger Pan, Zoom, Rotate & Scroll
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-        guard !isPalmRejectionActive, !session.twoFingerScrollEnabled else { return }
+        guard !isPalmRejectionActive, session.canvasGesturesEnabled, !session.twoFingerScrollEnabled else { return }
         if gesture.state == .began {
             lastPinchScale = session.zoomScale
         } else if gesture.state == .changed {
@@ -451,6 +451,8 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
             return
         }
 
+        guard session.canvasGesturesEnabled else { return }
+
         let delta = gesture.translation(in: self)
         gesture.setTranslation(.zero, in: self)
         let maxPanX = max(bounds.width * max(session.zoomScale, 1.0) * 0.75, 200)
@@ -463,7 +465,7 @@ final class PencilCanvasUIView: UIView, UIPencilInteractionDelegate, UIGestureRe
     }
 
     @objc private func handleRotation(_ gesture: UIRotationGestureRecognizer) {
-        guard !isPalmRejectionActive, !session.twoFingerScrollEnabled else { return }
+        guard !isPalmRejectionActive, session.canvasGesturesEnabled, !session.twoFingerScrollEnabled else { return }
         if gesture.state == .began {
             rawRotationRadians = session.rotationRadians
         } else if gesture.state == .changed {

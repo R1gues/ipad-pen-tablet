@@ -37,6 +37,7 @@ final class TabletSession {
     var panOffset: CGPoint = .zero
     var rotationRadians: CGFloat = 0.0
     var touchGesturesLocked = false
+    var canvasGesturesEnabled = true
     var touchAsMouseEnabled = false
     var twoFingerScrollEnabled = false
     var showTouchPanel = false
